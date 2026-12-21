@@ -818,11 +818,20 @@ void s2verify_state::full_sync(const event &last)
 	sysctx &r = m_ctx[0], &h = m_ctx[1];
 	m_full_syncs++;
 	m_one_sided = 0;
+	bool trace_started = false;
 	if (!m_tracing && m_cfg.trace_from_sync && m_full_syncs >= m_cfg.trace_from_sync)
+	{
 		start_trace();
+		trace_started = m_tracing;
+	}
 	if (m_tracing)
 		for (int i = 0; i < 2; i++)
+		{
 			trace_note(i, util::string_format("S %u %u %s", unsigned(m_full_syncs), m_frame, event_text(last)));
+			// the instruction each CPU is stopped in front of will run without another hook call
+			if (trace_started)
+				trace_insn(i, u32(m_ctx[i].sys->maincpu().state_int(STATE_GENPCBASE)) & 0xffffff);
+		}
 	if (m_cfg.trace_events)
 		osd_printf_info("s2v: sync %u frame %u %s @%s\n", unsigned(m_full_syncs), m_frame, event_text(last), machine().time().as_string(9));
 
@@ -1101,7 +1110,25 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 	u32 const rsp = u32(rc.state_int(M68K_SP)), hsp = u32(hc.state_int(M68K_SP));
 
 	// --- registers
-	if (!m_first_sync)
+	// An interrupt taken while inside replaced code starts from the replacement's registers (C locals,
+	// the thunk's state), which legitimately differ.  The handler saves and restores them, so while any
+	// interrupt frame sits above a replaced frame (and at the interrupt's exit back into replaced code)
+	// registers are not compared; memory, VDP and everything else still are.
+	auto regs_tainted = [this] (const sysctx &c) {
+		bool in_replaced = false;
+		for (auto &fr : c.stack)
+		{
+			if (fr.replaced)
+				in_replaced = true;
+			else if (in_replaced && m_db.functions[fr.func].kind == FK_INTERRUPT)
+				return true;
+		}
+		return false;
+	};
+	bool skip_regs = regs_tainted(r) || regs_tainted(h);
+	if (last.kind == EV_EXIT && last.func >= 0 && m_db.functions[last.func].kind == FK_INTERRUPT && (r.span_depth || h.span_depth))
+		skip_regs = true;
+	if (!m_first_sync && !skip_regs)
 	{
 		const contract &k = m_db.contract_for(last.func);
 		u16 mask = last.kind == EV_ENTRY ? k.in : last.kind == EV_EXIT ? k.out : 0;
@@ -1562,9 +1589,6 @@ void s2verify_state::start_trace()
 		std::fill(m_ctx[i].bitmap.begin(), m_ctx[i].bitmap.end(), ~0U);
 	}
 	m_tracing = true;
-	// the instruction each CPU is stopped in front of will run without another hook call
-	for (int i = 0; i < 2; i++)
-		trace_insn(i, u32(m_ctx[i].sys->maincpu().state_int(STATE_GENPCBASE)) & 0xffffff);
 	osd_printf_info("s2verify: tracing every instruction from sync %u (frame %u)\n", unsigned(m_full_syncs), m_frame);
 }
 

@@ -55,13 +55,26 @@ Changes from the plan below, decided while building it:
 * **No generic deep compare.** Comparison is explicit (RAM, VRAM/CRAM/VSRAM/regs, VDP latches and
   interrupt state, cycle counts, Z80 PC, bus and bank) rather than a generic walk of save-state items.
 
-Not done yet:
-* Checkpoints and `rewind_trace` (phase 5).
-* A custom side-by-side layout.
+Added after the first status update:
+* **Checkpoints.** A MAME save state plus a serialized harness state, written every 300 frames.
+  `--trace-on-fail` replays from the last checkpoint before the last good sync and traces every
+  instruction and RAM/VDP write of both CPUs. The merged, source-annotated listing marks the writes
+  that produced differing bytes.
+* **Side-by-side layout** with a status line (IN SYNC / MISMATCH, frame, sync count).
+* **Short functions (2-5 bytes)** are patched with a line-A opcode and a trampoline.
+* **Z80 bus and reset writes are synchronised everywhere once armed**, not only inside replaced code.
+  MAME's Z80 eats whole timeslices while its bus is requested, and the two systems see different
+  timeslice boundaries. That desynced REF vs REF by one Z80 cycle after about 1700 frames in focused mode.
+* **Stack.** Inside replaced code, the region from the outermost replaced function's entry SP upward is
+  compared, so a corrupted caller frame is caught at once.
+* **C path.** `s2v_hybrid.py` compiles C with m68k-elf-gcc (built from source into `~/s2c/.deps/m68k`),
+  links it against `s2.syms.ld`, and generates register-file thunks (`struct s2_regs`). The runtime is
+  `sonic2c/runtime/s2rt.S` (`s2_call`, `s2v_idle`, SR access). Headers: `include/s2/{ram,rom,sst,constants,rt}.h`.
+
+Still not done:
 * The `--interactive` and `--debug` paths have not been exercised with a window.
-* Deferral of 68000 YM2612 writes (Sonic 2 makes none from the 68000 in game code).
-* A trampoline for functions shorter than 6 bytes.
-* The C linking path (phase 6).
+* Deferral of 68000 YM2612 writes.
+* A private C stack for deep C/asm nesting (the game's stack is `$140` bytes).
 
 ---
 
