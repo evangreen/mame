@@ -26,8 +26,12 @@ Requires SDL2 and python3. On this machine SDL2 2.32 was built from source into 
 The driver reads its run configuration from the JSON file named by `S2V_CONFIG`:
 
 ```sh
-S2V_CONFIG=/path/to/run.json ./s2v s2verify -video none -sound none -nothrottle
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy S2V_CONFIG=/path/to/run.json \
+    ./s2v s2verify -video none -sound none -nothrottle -window
 ```
+
+(The SDL dummy drivers matter on macOS: without them SDL still takes over the display, as a black
+fullscreen window, even with `-video none`.)
 
 Normally you don't run it by hand: `sonic2c/tools/s2v_run.py` writes the config, runs `s2v`,
 and summarises the report.
@@ -35,7 +39,8 @@ and summarises the report.
 Config keys: `ref_rom`, `hyb_rom`, `syms` (s2.syms.json), `hyb` (hybrid side file), `contracts`,
 `scenario`, `report`, `record`, `mode` (`focused` | `strict`), `arm_at` (default `EntryPoint`),
 `on_mismatch` (`exit` | `break`), `max_frames`, `starvation_frames`, `starvation_is_error`,
-`compare_z80`, `trace_events`, `ignore` (extra RAM ranges).
+`compare_z80`, `trace_events`, `ignore` (extra RAM ranges), `checkpoint_every_frames`, `checkpoint_dir`,
+`checkpoint_keep`, `trace_from_sync`, `trace_dir`, `trace_max_lines`.
 
 ## Code map
 

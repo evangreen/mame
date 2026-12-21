@@ -149,6 +149,9 @@ private:
 	u32 m_last_idle_pc = 0;
 	u32 m_one_sided = 0;
 
+	bool m_cstack_violation = false;
+	u32 m_cstack_violation_addr = 0, m_cstack_violation_pc = 0;
+
 	// checkpoints (save states) and harness state serialization
 	std::vector<u8> m_hstate;
 	u32 m_hstate_len = 0;
@@ -393,6 +396,17 @@ void s2verify_state::install_taps(sysctx &c)
 				c.dirty[blk >> 6] |= u64(1) << (blk & 63);
 				if (m_tracing && m_trace[idx])
 					fprintf(m_trace[idx], "W %06X %04X %04X %06X\n", (offset & 0xffff) | 0xff0000, data, mem_mask, unsigned(u32(c.sys->maincpu().state_int(STATE_GENPCBASE)) & 0xffffff));
+				if (idx == 0 && m_db.cstack_end && !m_cstack_violation && m_frames_seen)
+				{
+					u32 const a24 = (offset & 0xffff) | 0xff0000;
+					if (a24 >= m_db.cstack_start && a24 < m_db.cstack_end)
+					{
+						// The original game itself uses the region the hybrid's C code uses as its stack
+						m_cstack_violation = true;
+						m_cstack_violation_addr = a24;
+						m_cstack_violation_pc = u32(c.sys->maincpu().state_int(STATE_GENPCBASE)) & 0xffffff;
+					}
+				}
 			}));
 	c.taps.push_back(space.install_write_tap(0xc00000, 0xc0001f, "s2v_vdp",
 			[this, &c, idx] (offs_t offset, u16 &data, u16 mem_mask) {
@@ -835,6 +849,13 @@ void s2verify_state::full_sync(const event &last)
 	if (m_cfg.trace_events)
 		osd_printf_info("s2v: sync %u frame %u %s @%s\n", unsigned(m_full_syncs), m_frame, event_text(last), machine().time().as_string(9));
 
+	if (m_cstack_violation)
+	{
+		mismatch("CSTACK", util::string_format("the original game wrote $%06X at %s, inside the region the hybrid uses as its private C "
+				"stack ($%06X-$%06X); choose another region (manifest \"c_stack\")", m_cstack_violation_addr,
+				m_db.describe_rom(m_cstack_violation_pc, false), m_db.cstack_start, m_db.cstack_end - 1), {}, 0);
+		return;
+	}
 	std::vector<diff_entry> diffs;
 	u32 total = 0;
 	if (!compare_state(last, diffs, total))
@@ -1179,6 +1200,8 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 	else if (rfloor && rfloor == hfloor)
 		live_from = rfloor;
 	auto ignored = [&] (u32 a24) -> bool {
+		if (a24 >= m_db.cstack_start && a24 < m_db.cstack_end)
+			return true; // the hybrid's private C stack
 		for (auto &g : m_db.compare_ignore)
 			if (a24 >= g.start && a24 < g.end)
 				return !(g.rule == "stack" && a24 >= live_from);

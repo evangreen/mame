@@ -309,6 +309,11 @@ bool database::load_hyb(const std::string &path, std::string &err)
 		new_code_start = num(d["new_code_region"][0]);
 		new_code_end = num(d["new_code_region"][1]) + 1;
 	}
+	if (d.HasMember("c_stack") && d["c_stack"].IsArray() && d["c_stack"].Size() == 2)
+	{
+		cstack_start = num(d["c_stack"][0]) & 0xffffff;
+		cstack_end = (num(d["c_stack"][1]) & 0xffffff) + 1;
+	}
 	idle_hyb = idle_ref;
 	if (d.HasMember("idle_points"))
 		for (auto &ip : d["idle_points"].GetArray())
@@ -416,6 +421,8 @@ std::string database::describe_ram(u32 addr) const
 		return util::string_format("Object slot %u%s+$%02X%s", slot, slotname.empty() ? "" : (" (" + slotname + ")").c_str(), off,
 				field.empty() ? "" : (" (" + field + ")").c_str());
 	}
+	if (addr >= cstack_start && addr < cstack_end)
+		return util::string_format("C stack $%06X", addr);
 	for (auto &g : compare_ignore)
 		if (g.rule == "stack" && addr >= g.start && addr < g.end)
 			return util::string_format("stack $%06X (System_Stack-$%X)", addr, g.end - addr);

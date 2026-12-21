@@ -71,10 +71,15 @@ Added after the first status update:
   links it against `s2.syms.ld`, and generates register-file thunks (`struct s2_regs`). The runtime is
   `sonic2c/runtime/s2rt.S` (`s2_call`, `s2v_idle`, SR access). Headers: `include/s2/{ram,rom,sst,constants,rt}.h`.
 
+* **Private C stack.** Thunks switch to `$FFF100`-`$FFF5FF` (1280 bytes that REV01 never uses).
+  The region is excluded from comparison, and the run fails with `CSTACK` if the original game writes
+  it after boot.
+* **Headless runs** set `SDL_VIDEODRIVER=dummy`/`SDL_AUDIODRIVER=dummy`. Without them SDL on macOS
+  blanked the display even with `-video none`.
+
 Still not done:
 * The `--interactive` and `--debug` paths have not been exercised with a window.
 * Deferral of 68000 YM2612 writes.
-* A private C stack for deep C/asm nesting (the game's stack is `$140` bytes).
 
 ---
 

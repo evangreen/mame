@@ -101,6 +101,7 @@ public:
 	std::vector<std::pair<u32, std::string>> hyb_symbols;   // sorted by addr
 	u32 object_ram_base = 0, object_ram_end = 0, object_size = 0x40;
 	u32 new_code_start = 0, new_code_end = 0;
+	u32 cstack_start = 0, cstack_end = 0;          // private C stack (24-bit, end exclusive), not compared
 	std::string rom_sha1, hyb_rom_sha1, base_rom_sha1;
 	std::unordered_map<std::string, contract> contracts;
 	contract default_contract;
