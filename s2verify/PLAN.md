@@ -24,6 +24,45 @@ the C-to-ROM link step. This plan defines the interface the hybrid build must me
 (§4) and provides an asm-only hybrid builder so the harness can be fully tested
 before any C exists.
 
+
+## Status (2026-12-21)
+
+Built and working: phases 0-4 and part of 5. `tools/s2v_run.py --selftest` in sonic2c passes 12/12:
+REF vs REF strict, two equivalent-but-retimed hybrids (focused and strict, with V_Int handler and DMA
+queue slowed by thousands of cycles), and 9 mutants. Each mutant is caught at the right function with
+the right kind. Runs are deterministic (identical reports, sync counts included). Speed on this M4 Pro,
+headless, with both systems running: strict about 3x real time, focused about 3-4x real time.
+
+Changes from the plan below, decided while building it:
+* **Arming at reset (`arm_at` default `EntryPoint`).** Arming at the first V_Int let the two Z80s
+  start at different times during boot.
+* **Boot checksum.** The hybrid keeps the header's ROM end and checksum. A compensation word in the
+  original image's zero padding (`$FFFFC`) keeps the boot checksum loop identical, down to the X flag.
+* **Rendezvous time.** It is the max of both 68000s' and both Z80s' local times, not of the arrival
+  times. A stalled CPU keeps eating cycles until the end of its timeslice.
+* **Z80 bus and reset writes inside spans** are deferred in `s2v_mdsys` and applied in both systems
+  at the rendezvous (IOSYNC). This is what keeps the Z80s cycle-identical when replaced code is
+  slower or faster.
+* **Idle points** are found automatically: a poll of a RAM variable whose short branch loops straight
+  back to the poll. That finds WaitForVint and the Hint_flag wait in BuildSprites_2P. They are soft
+  events: run one more iteration, then park until the interrupt.
+* **Loop back-edges.** A branch back to the current function's own start, at the same SP, is a loop,
+  not a call (NemDecRun).
+* **Interrupt starvation in long leaf code** (decompressors) is a soft warning by default. It is
+  symmetric between the two systems.
+* **Config path.** The emulator reads the config from the `S2V_CONFIG` environment variable instead
+  of a new emu option.
+* **No generic deep compare.** Comparison is explicit (RAM, VRAM/CRAM/VSRAM/regs, VDP latches and
+  interrupt state, cycle counts, Z80 PC, bus and bank) rather than a generic walk of save-state items.
+
+Not done yet:
+* Checkpoints and `rewind_trace` (phase 5).
+* A custom side-by-side layout.
+* The `--interactive` and `--debug` paths have not been exercised with a window.
+* Deferral of 68000 YM2612 writes (Sonic 2 makes none from the 68000 in game code).
+* A trampoline for functions shorter than 6 bytes.
+* The C linking path (phase 6).
+
 ---
 
 ## 1. Key decisions (and why)
