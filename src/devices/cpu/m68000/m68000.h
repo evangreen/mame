@@ -60,6 +60,28 @@ public:
 	u64 vpa_sync(offs_t address, u64 current_time);
 	u32 vpa_after(offs_t address);
 
+	// Lockstep verification hooks (used by s2verify).  All inert unless configured.
+	//
+	// The boundary hook is called at an instruction boundary, before the instruction at
+	// 'pc' executes, when bit (pc >> 1) is set in the bitmap, or (if after_return is set)
+	// when the previous instruction was in the $4E70-$4E77 group (rts/rte/rtr/...).
+	// prev_op is the opcode of the instruction that just completed.  If the hook returns
+	// true the instruction is not executed and execute_run returns; the hook must have
+	// suspended the CPU and/or aborted the timeslice.  The hook is not called again for
+	// the same boundary when execution resumes.
+	using boundary_hook_func = std::function<bool (offs_t pc, u16 prev_op)>;
+	void set_boundary_hook(boundary_hook_func hook, const u32 *bitmap, bool after_return);
+	void clear_boundary_hook();
+	// Interrupt gate: while closed, no interrupt is accepted at instruction boundaries
+	// (pending state is retained and re-evaluated when the gate opens).
+	void set_irq_gate(bool closed);
+	bool irq_gate_closed() const { return m_irq_gate_closed; }
+	// Highest pending interrupt level the current SR mask would accept, ignoring the gate.
+	int acceptable_irq_level() const;
+	// Only valid while stopped at a boundary (after the hook returned true): take the
+	// acceptable pending interrupt instead of executing the instruction.
+	bool take_irq_at_boundary();
+
 protected:
 	struct mmu_disabled : public mmu {
 		u16 read_program(offs_t addr, u16 mem_mask) override;
@@ -194,6 +216,15 @@ protected:
 	u32 m_next_state;
 	u32 m_post_run;
 	int m_post_run_cycles;
+
+	// Lockstep verification hook state
+	boundary_hook_func m_boundary_hook;
+	const u32 *m_boundary_bitmap;
+	bool m_boundary_after_return;
+	bool m_boundary_active;
+	bool m_boundary_skip;
+	bool m_irq_gate_closed;
+	u16 m_prev_irdi;
 
 	// Typed constructor
 	m68000_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock);

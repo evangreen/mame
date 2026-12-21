@@ -118,6 +118,28 @@ public:
 
 	inline u16 vdp_get_word_from_68k_mem(u32 source);
 
+	// Read-only snapshot of logical VDP state for external verification harnesses (s2verify).
+	struct verify_state
+	{
+		const u16 *vram; u32 vram_words;
+		const u16 *cram; u32 cram_words;
+		const u16 *vsram; u32 vsram_words;
+		const u8 *regs; u32 reg_count;
+		const u16 *sat_cache; u32 sat_cache_words;
+		u8 code; u32 address; bool command_pending; bool vram_fill_pending;
+		u16 command_part1, command_part2, vram_fill_length;
+		int irq4counter, irq6_pending, irq4_pending, scanline_counter, vblank_flag, sprite_collision;
+	};
+	verify_state get_verify_state() const
+	{
+		return verify_state{
+			m_vram.get(), m_vram_size / 2, m_cram.get(), m_cram_size / 2, m_vsram.get(), 0x80 / 2,
+			m_regs.get(), 0x20, m_internal_sprite_attribute_table.get(), 0x400 / 2,
+			m_vdp_code, m_vdp_address, m_command_pending, m_vram_fill_pending,
+			m_command_part1, m_command_part2, m_vram_fill_length,
+			m_irq4counter, m_irq6_pending, m_irq4_pending, m_scanline_counter, m_vblank_flag, m_sprite_collision };
+	}
+
 protected:
 	sega315_5313_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock, u32 vram_size, u32 cram_size);
 

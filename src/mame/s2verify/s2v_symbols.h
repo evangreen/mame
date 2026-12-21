@@ -1,0 +1,114 @@
+// license:BSD-3-Clause
+// copyright-holders:Evan Green
+/*
+    s2verify: symbol database, contracts and run configuration (JSON side files).
+*/
+
+#ifndef MAME_S2VERIFY_S2V_SYMBOLS_H
+#define MAME_S2VERIFY_S2V_SYMBOLS_H
+
+#pragma once
+
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace s2v {
+
+enum : u8 { FK_SUB = 0, FK_ROUTINE, FK_OBJECT, FK_INTERRUPT };
+
+struct function_info
+{
+	std::string name;
+	u32 start = 0;
+	u32 end = 0;
+	u8 kind = FK_SUB;
+	bool replaced = false;      // replaced in the hybrid ROM (from hyb.s2v.json)
+	u32 impl_addr = 0;
+	std::string impl_name;
+};
+
+struct ram_var
+{
+	std::string name;
+	u32 addr = 0;       // 24-bit (0xFFxxxx)
+	u32 size = 0;
+};
+
+struct range
+{
+	std::string name;
+	u32 start = 0;      // inclusive
+	u32 end = 0;        // exclusive
+	std::string rule;
+};
+
+// Register sets are 16-bit masks: bits 0-7 = d0-d7, bits 8-15 = a0-a7.
+struct contract
+{
+	u16 in = 0xffff;
+	u16 out = 0xffff;       // compared at exit (outputs and preserved registers)
+	bool ccr_in = false;
+	bool ccr_out = true;
+	bool nosync = false;        // never report events for this function (e.g. inlined helpers)
+};
+
+struct run_config
+{
+	std::string base_dir;
+	std::string ref_rom, hyb_rom, syms, hyb, contracts, scenario, report, record;
+	std::string mode = "focused";          // focused | strict
+	std::string arm_at = "V_Int";
+	std::string on_mismatch = "exit";      // exit | break | log
+	u32 stop_after_mismatches = 1;
+	u32 max_frames = 0;                    // 0 = unlimited (scenario 'end' also stops)
+	u32 deep_compare_every_frames = 1;
+	u32 starvation_frames = 3;
+	bool starvation_is_error = false;
+	bool compare_z80 = false;              // Z80 RAM differences are hard errors (soft otherwise)
+	bool trace_events = false;             // print every rendezvous to the console
+	std::vector<range> extra_ignore;
+};
+
+class database
+{
+public:
+	bool load_syms(const std::string &path, std::string &err);
+	bool load_hyb(const std::string &path, std::string &err);
+	bool load_contracts(const std::string &path, std::string &err);
+
+	std::vector<function_info> functions;          // sorted by start
+	std::unordered_map<u32, int> func_by_start;
+	std::map<u32, int> func_by_start_ordered;
+	std::vector<u32> idle_ref, idle_hyb;
+	std::vector<ram_var> ram;                      // sorted by addr
+	std::map<std::string, u32> labels;             // ROM labels
+	std::map<std::string, u32> ram_by_name;
+	std::vector<std::pair<std::string, u32>> sst;  // name, offset (first name per offset first)
+	std::vector<range> vram_regions;
+	std::vector<range> compare_ignore;
+	std::vector<std::pair<u32, std::string>> hyb_symbols;   // sorted by addr
+	u32 object_ram_base = 0, object_ram_end = 0, object_size = 0x40;
+	u32 new_code_start = 0, new_code_end = 0;
+	std::string rom_sha1, hyb_rom_sha1, base_rom_sha1;
+	std::unordered_map<std::string, contract> contracts;
+	contract default_contract;
+	bool have_hyb = false;
+
+	int function_containing(u32 addr) const;
+	std::string describe_rom(u32 addr, bool hyb) const;
+	std::string describe_ram(u32 addr) const;           // addr: 24-bit
+	std::string describe_vram(u32 addr) const;
+	const contract &contract_for(int func) const;
+	bool resolve(const std::string &expr, u32 &value) const;   // symbol[+/-offset] or number
+};
+
+bool load_config(const std::string &path, run_config &cfg, std::string &err);
+bool sha1_of_file(const std::string &path, std::string &out, std::vector<u8> *data);
+std::string reg_name(int r);
+std::string hex(u32 v, int digits = 0);
+
+} // namespace s2v
+
+#endif // MAME_S2VERIFY_S2V_SYMBOLS_H

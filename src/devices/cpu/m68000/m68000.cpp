@@ -29,7 +29,13 @@ m68000_device::m68000_device(const machine_config &mconfig, device_type type, co
 	  m_mmu(nullptr),
 	  m_disable_spaces(false),
 	  m_disable_specifics(false),
-	  m_disable_interrupt_callback(false)
+	  m_disable_interrupt_callback(false),
+	  m_boundary_bitmap(nullptr),
+	  m_boundary_after_return(false),
+	  m_boundary_active(false),
+	  m_boundary_skip(false),
+	  m_irq_gate_closed(false),
+	  m_prev_irdi(0)
 {
 }
 
@@ -160,6 +166,27 @@ void m68000_device::execute_run()
 		while(m_icount > 0) {
 			if(m_inst_state >= S_first_instruction) {
 				m_ipc = m_pc - 2;
+				if(m_boundary_active) [[unlikely]] {
+					if(m_boundary_skip)
+						m_boundary_skip = false;
+					else {
+						u16 prev = m_irdi;
+						offs_t pc = m_ipc & 0xffffff;
+						if(((m_boundary_bitmap[pc >> 6] >> ((pc >> 1) & 31)) & 1) ||
+						   (m_boundary_after_return && (prev & 0xfff8) == 0x4e70)) {
+							m_prev_irdi = prev;
+							if(m_boundary_hook(pc, prev)) {
+								m_boundary_skip = true;
+								break;
+							}
+						}
+					}
+					// the hook may have converted this boundary into an interrupt
+					if(m_inst_state < S_first_instruction) {
+						(this->*(m_handlers_f[m_inst_state]))();
+						continue;
+					}
+				}
 				m_irdi = m_ird;
 
 				if(debugger_enabled())
@@ -286,6 +313,9 @@ void m68000_device::device_start()
 	save_item(NAME(m_nmi_pending));
 	save_item(NAME(m_int_level));
 	save_item(NAME(m_int_next_state));
+	save_item(NAME(m_boundary_skip));
+	save_item(NAME(m_irq_gate_closed));
+	save_item(NAME(m_prev_irdi));
 	save_item(NAME(m_nmi_uses_generic));
 	save_item(NAME(m_last_vpa_time));
 
@@ -464,9 +494,54 @@ void m68000_device::execute_set_input(int inputnum, int state)
 	update_interrupt();
 }
 
-void m68000_device::update_interrupt()
+void m68000_device::set_boundary_hook(boundary_hook_func hook, const u32 *bitmap, bool after_return)
+{
+	m_boundary_hook = std::move(hook);
+	m_boundary_bitmap = bitmap;
+	m_boundary_after_return = after_return;
+	m_boundary_active = bool(m_boundary_hook) && bitmap;
+	m_boundary_skip = false;
+}
+
+void m68000_device::clear_boundary_hook()
+{
+	m_boundary_hook = nullptr;
+	m_boundary_bitmap = nullptr;
+	m_boundary_active = false;
+	m_boundary_skip = false;
+}
+
+void m68000_device::set_irq_gate(bool closed)
+{
+	m_irq_gate_closed = closed;
+	update_interrupt();
+}
+
+int m68000_device::acceptable_irq_level() const
 {
 	if(m_nmi_pending)
+		return 7;
+	if(m_int_level > ((m_sr >> 8) & 7))
+		return m_int_level;
+	return 0;
+}
+
+bool m68000_device::take_irq_at_boundary()
+{
+	int level = acceptable_irq_level();
+	if(!level || m_inst_state < S_first_instruction || m_inst_substate)
+		return false;
+	m_next_state = (level << 24) | S_INTERRUPT;
+	m_inst_state = S_INTERRUPT;
+	m_boundary_skip = false;
+	return true;
+}
+
+void m68000_device::update_interrupt()
+{
+	if(m_irq_gate_closed)
+		m_int_next_state = 0;
+	else if(m_nmi_pending)
 		m_int_next_state = (7 << 24) | S_INTERRUPT;
 	else if(m_int_level > ((m_sr >> 8) & 7))
 		m_int_next_state = (m_int_level << 24) | S_INTERRUPT;

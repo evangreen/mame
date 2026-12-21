@@ -1,0 +1,1411 @@
+// license:BSD-3-Clause
+// copyright-holders:Evan Green
+/*
+    s2verify: lockstep verifier for Sonic the Hedgehog 2 asm-to-C translation.
+
+    Two complete Mega Drive systems run side by side in one machine:
+      :ref  the original ROM (assembled from s2disasm)
+      :hyb  the hybrid ROM, in which some functions jump into C
+
+    The harness tracks function entry/exit events in both 68000s (via a boundary hook in the
+    68000 core), rendezvouses the two CPUs at each reported event on the shared emulated
+    timeline, compares RAM / VDP / registers there, and gates interrupts so they are only
+    accepted at those events.  See s2verify/PLAN.md for the design.
+
+    The run is configured by a JSON file named by the S2V_CONFIG environment variable.
+*/
+
+#include "emu.h"
+
+#include "s2v_mdsys.h"
+#include "s2v_symbols.h"
+
+#include "debugger.h"
+#include "debug/debugcon.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <deque>
+#include <fstream>
+#include <sstream>
+
+namespace {
+
+using namespace s2v;
+
+enum : u8 { F_START = 1, F_IDLE = 2, F_BODY = 4, F_COVER = 8 };
+enum : u8 { EV_ENTRY = 0, EV_EXIT, EV_IDLE };
+
+const char *const ev_names[] = { "ENTRY", "EXIT", "IDLE" };
+
+struct event
+{
+	u8 kind = EV_ENTRY;
+	bool abnormal = false;
+	int func = -1;
+	u32 pc = 0;
+	u32 sp = 0;
+	u64 seq = 0;
+	u32 frame = 0;
+};
+
+struct frame_t
+{
+	int func;
+	u32 entry_sp;
+	bool replaced;
+};
+
+struct diff_entry
+{
+	std::string area;   // RAM, VDP, REG, Z80
+	std::string where;  // symbolic location
+	u32 addr;
+	u32 ref;
+	u32 hyb;
+};
+
+struct pad_change { u32 frame; int port; u8 buttons; };
+struct poke_t { u32 frame; int size; u32 addr; u32 value; std::string text; };
+
+struct sysctx
+{
+	s2v_mdsys_device *sys = nullptr;
+	const char *name = "";
+	bool is_hyb = false;
+	std::vector<u8> flags;              // per word address
+	std::vector<u32> bitmap;            // 1 bit per word address, for the 68000 hook
+	std::vector<frame_t> stack;
+	int span_depth = 0;
+	std::deque<event> queue;
+	std::deque<event> history;
+	bool armed = false;
+	bool stopped = false;
+	attotime arrival;
+	u64 seq = 0;
+	u64 dirty[16] = {};                 // 1024 blocks of 64 bytes
+	bool vdp_dirty = true;
+	std::vector<memory_passthrough_handler> taps;
+	std::unordered_map<u32, u32> coverage;
+	bool bypass = false;
+	u32 bypass_pc = 0;
+	u32 starve = 0;
+	u32 guard_pc = ~0U, guard_sp = 0;   // suppress re-entry after an interrupt taken at an entry boundary
+	u64 entries = 0;
+	std::vector<u32> func_entries;      // per function, entries since arming
+};
+
+class s2verify_state : public driver_device
+{
+public:
+	s2verify_state(const machine_config &mconfig, device_type type, const char *tag)
+		: driver_device(mconfig, type, tag)
+		, m_ref(*this, "ref")
+		, m_hyb(*this, "hyb")
+		, m_pads(*this, "PAD%u", 1U)
+	{
+	}
+
+	void s2verify(machine_config &config) ATTR_COLD;
+
+protected:
+	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
+
+private:
+	required_device<s2v_mdsys_device> m_ref;
+	required_device<s2v_mdsys_device> m_hyb;
+	required_ioport_array<2> m_pads;
+
+	run_config m_cfg;
+	database m_db;
+	bool m_enabled = false;
+	bool m_strict = false;
+	int m_arm_func = -1;
+	int m_vint_func = -1;
+	std::vector<bool> m_nosync;     // functions that never produce events (contract "nosync")
+	sysctx m_ctx[2];
+
+	emu_timer *m_sync_timer = nullptr;
+	emu_timer *m_watch_timer = nullptr;
+	bool m_parked = false;
+	u32 m_parked_checks = 0;
+	bool m_irq_grace = false;
+	bool m_halted = false;
+	bool m_finished = false;
+	bool m_first_sync = true;
+
+	u64 m_full_syncs = 0;
+	u64 m_events_matched = 0;
+	u32 m_frame = 0;
+	u32 m_frames_seen = 0;
+	u64 m_last_idle_sync = ~u64(0) - 1;
+	u32 m_last_idle_pc = 0;
+	u32 m_one_sided = 0;
+	u64 m_last_full_sync_count = 0;
+	struct { bool valid = false; event ev; u32 frame = 0; u64 sync = 0; attotime time; std::vector<std::string> ref_stack, hyb_stack; } m_last_good;
+
+	// scenario
+	std::vector<pad_change> m_pad_changes;
+	std::vector<poke_t> m_pokes;
+	std::vector<std::string> m_expect_reached;
+	u32 m_end_frame = 0;
+	bool m_have_scenario = false;
+	u8 m_cur_pad[2] = {0, 0};
+	std::ofstream m_record;
+	std::vector<std::string> m_soft_warnings;
+
+	// result
+	std::string m_status = "running";
+	std::string m_mismatch_kind;
+	std::string m_mismatch_text;
+	std::vector<diff_entry> m_diffs;
+	u32 m_total_diffs = 0;
+
+	void fatal_config(const std::string &msg);
+	bool load_scenario(const std::string &path, std::string &err);
+	void build_maps(sysctx &c, bool hyb);
+	void install_taps(sysctx &c);
+
+	bool on_boundary(int idx, offs_t pc, u16 prev_op);
+	bool unwind(sysctx &c, u32 sp, u32 pc, bool abnormal);
+	bool enter(sysctx &c, u32 pc, u32 sp);
+	void queue_event(sysctx &c, u8 kind, int func, u32 pc, u32 sp, bool abnormal = false);
+	void update_gate(sysctx &c);
+	void stop(sysctx &c);
+	void resume(sysctx &c);
+	void halt_both();
+
+	TIMER_CALLBACK_MEMBER(process);
+	TIMER_CALLBACK_MEMBER(watchdog);
+	void full_sync(const event &last);
+	void handle_parked();
+	void take_irq_both(const event *last);
+	void on_frame();
+	void irq_changed(s2v_mdsys_device &sys);
+
+	bool compare_state(const event &last, std::vector<diff_entry> &diffs, u32 &total);
+	void compare_z80(std::vector<diff_entry> &diffs, u32 &total);
+
+	void mismatch(const std::string &kind, const std::string &text, std::vector<diff_entry> diffs, u32 total);
+	void finish(const std::string &status);
+	std::vector<std::string> stack_names(const sysctx &c) const;
+	std::string event_text(const event &e) const;
+	std::string func_name(int f) const { return (f >= 0 && f < int(m_db.functions.size())) ? m_db.functions[f].name : "?"; }
+	void write_report();
+	void print_summary();
+
+	void debug_command(const std::vector<std::string_view> &params);
+};
+
+//-------------------------------------------------
+//  setup
+//-------------------------------------------------
+
+void s2verify_state::fatal_config(const std::string &msg)
+{
+	throw emu_fatalerror("s2verify: %s\n", msg);
+}
+
+static u8 parse_buttons(const std::string &s, bool &ok)
+{
+	ok = true;
+	if (s == "-" || s == "none")
+		return 0;
+	u8 b = 0;
+	std::istringstream is(s);
+	std::string item;
+	while (std::getline(is, item, '+'))
+	{
+		for (auto &ch : item) ch = toupper(ch);
+		if (item == "UP") b |= 0x01;
+		else if (item == "DOWN") b |= 0x02;
+		else if (item == "LEFT") b |= 0x04;
+		else if (item == "RIGHT") b |= 0x08;
+		else if (item == "B") b |= 0x10;
+		else if (item == "C") b |= 0x20;
+		else if (item == "A") b |= 0x40;
+		else if (item == "START") b |= 0x80;
+		else ok = false;
+	}
+	return b;
+}
+
+static std::string buttons_text(u8 b)
+{
+	if (!b)
+		return "-";
+	static const char *const names[] = { "UP", "DOWN", "LEFT", "RIGHT", "B", "C", "A", "START" };
+	std::string s;
+	for (int i = 0; i < 8; i++)
+		if (BIT(b, i))
+			s += (s.empty() ? "" : "+") + std::string(names[i]);
+	return s;
+}
+
+bool s2verify_state::load_scenario(const std::string &path, std::string &err)
+{
+	std::ifstream f(path);
+	if (!f)
+	{
+		err = "cannot read scenario " + path;
+		return false;
+	}
+	std::string line;
+	int lineno = 0;
+	while (std::getline(f, line))
+	{
+		lineno++;
+		auto hash = line.find('#');
+		if (hash != std::string::npos)
+			line = line.substr(0, hash);
+		std::istringstream is(line);
+		std::vector<std::string> tok;
+		std::string t;
+		while (is >> t)
+			tok.push_back(t);
+		if (tok.empty())
+			continue;
+		auto bad = [&] (const std::string &why) { err = util::string_format("%s:%d: %s", path, lineno, why); return false; };
+		if (tok[0] == "arm")
+		{
+			if (tok.size() < 2 || tok[1].rfind("event=", 0) != 0)
+				return bad("expected: arm event=<Function>");
+			m_cfg.arm_at = tok[1].substr(6);
+		}
+		else if (tok[0] == "end")
+		{
+			if (tok.size() < 2)
+				return bad("expected: end <frame>");
+			m_end_frame = strtoul(tok[1].c_str(), nullptr, 0);
+		}
+		else if (tok[0] == "expect_reached")
+		{
+			for (size_t i = 1; i < tok.size(); i++)
+				m_expect_reached.push_back(tok[i]);
+		}
+		else if (tok[0] == "at")
+		{
+			if (tok.size() < 4)
+				return bad("expected: at <frame>[..<frame>] <pad1|pad2|poke.b|poke.w|poke.l> ...");
+			u32 f0, f1;
+			auto dots = tok[1].find("..");
+			if (dots != std::string::npos)
+			{
+				f0 = strtoul(tok[1].substr(0, dots).c_str(), nullptr, 0);
+				f1 = strtoul(tok[1].substr(dots + 2).c_str(), nullptr, 0);
+			}
+			else
+				f0 = f1 = strtoul(tok[1].c_str(), nullptr, 0);
+			if (tok[2] == "pad1" || tok[2] == "pad2")
+			{
+				bool ok;
+				u8 b = parse_buttons(tok[3], ok);
+				if (!ok)
+					return bad("bad buttons '" + tok[3] + "' (use UP DOWN LEFT RIGHT A B C START joined by +, or -)");
+				int port = tok[2] == "pad1" ? 0 : 1;
+				m_pad_changes.push_back({f0, port, b});
+				if (dots != std::string::npos)
+					m_pad_changes.push_back({f1 + 1, port, 0});
+			}
+			else if (tok[2] == "poke.b" || tok[2] == "poke.w" || tok[2] == "poke.l")
+			{
+				if (tok.size() < 5)
+					return bad("expected: at <frame> poke.<b|w|l> <symbol|addr> <value>");
+				poke_t p;
+				p.frame = f0;
+				p.size = tok[2] == "poke.b" ? 1 : tok[2] == "poke.w" ? 2 : 4;
+				if (!m_db.resolve(tok[3], p.addr))
+					return bad("unknown symbol '" + tok[3] + "'");
+				if (!m_db.resolve(tok[4], p.value))
+				{
+					// allow constants from s2.constants via labels/ram, else number
+					return bad("cannot evaluate value '" + tok[4] + "'");
+				}
+				p.addr &= 0xffffff;
+				p.text = line;
+				m_pokes.push_back(p);
+			}
+			else
+				return bad("unknown action '" + tok[2] + "'");
+		}
+		else
+			return bad("unknown directive '" + tok[0] + "'");
+	}
+	std::stable_sort(m_pad_changes.begin(), m_pad_changes.end(), [] (auto &a, auto &b) { return a.frame < b.frame; });
+	m_have_scenario = true;
+	return true;
+}
+
+void s2verify_state::build_maps(sysctx &c, bool hyb)
+{
+	c.flags.assign(0x800000, 0);
+	c.bitmap.assign(0x800000 / 32, 0);
+	auto set = [&] (u32 addr, u8 f) {
+		u32 w = (addr & 0xffffff) >> 1;
+		c.flags[w] |= f;
+		c.bitmap[w >> 5] |= 1U << (w & 31);
+	};
+	for (auto &f : m_db.functions)
+	{
+		set(f.start, F_START);
+		if (f.replaced)
+			for (u32 a = f.start + (hyb ? 6 : 2); a < f.end; a += 2)
+				set(a, hyb ? F_BODY : F_COVER);
+	}
+	for (u32 a : hyb ? m_db.idle_hyb : m_db.idle_ref)
+		set(a, F_IDLE);
+}
+
+void s2verify_state::install_taps(sysctx &c)
+{
+	address_space &space = c.sys->maincpu().space(AS_PROGRAM);
+	c.taps.push_back(space.install_write_tap(0xe00000, 0xffffff, "s2v_ram",
+			[&c] (offs_t offset, u16 &data, u16 mem_mask) {
+				u32 blk = (offset & 0xffff) >> 6;
+				c.dirty[blk >> 6] |= u64(1) << (blk & 63);
+			}));
+	c.taps.push_back(space.install_write_tap(0xc00000, 0xc0001f, "s2v_vdp",
+			[&c] (offs_t, u16 &, u16) { c.vdp_dirty = true; }));
+	c.taps.push_back(space.install_write_tap(0xd00000, 0xd0001f, "s2v_vdp2",
+			[&c] (offs_t, u16 &, u16) { c.vdp_dirty = true; }));
+}
+
+void s2verify_state::machine_start()
+{
+	const char *cfgpath = getenv("S2V_CONFIG");
+	if (!cfgpath || !*cfgpath)
+		fatal_config("set S2V_CONFIG to the path of a run config JSON file (see s2verify/README.md)");
+	std::string err;
+	if (!load_config(cfgpath, m_cfg, err))
+		fatal_config(err);
+	if (!m_db.load_syms(m_cfg.syms, err))
+		fatal_config(err);
+	if (!m_cfg.hyb.empty() && !m_db.load_hyb(m_cfg.hyb, err))
+		fatal_config(err);
+	if (!m_db.have_hyb)
+		m_db.idle_hyb = m_db.idle_ref;
+	if (!m_cfg.contracts.empty() && !m_db.load_contracts(m_cfg.contracts, err))
+		fatal_config(err);
+	if (!m_cfg.scenario.empty() && !load_scenario(m_cfg.scenario, err))
+		fatal_config(err);
+	m_strict = m_cfg.mode == "strict";
+
+	// ROMs
+	std::string sha;
+	std::vector<u8> image;
+	if (!sha1_of_file(m_cfg.ref_rom, sha, &image))
+		fatal_config("cannot read ref_rom " + m_cfg.ref_rom);
+	if (!m_db.rom_sha1.empty() && sha != m_db.rom_sha1)
+		fatal_config(util::string_format("ref_rom %s has sha1 %s but syms were generated for %s", m_cfg.ref_rom, sha, m_db.rom_sha1));
+	m_ref->load_rom(image);
+	if (!sha1_of_file(m_cfg.hyb_rom, sha, &image))
+		fatal_config("cannot read hyb_rom " + m_cfg.hyb_rom);
+	if (m_db.have_hyb && !m_db.hyb_rom_sha1.empty() && sha != m_db.hyb_rom_sha1)
+		fatal_config(util::string_format("hyb_rom %s has sha1 %s but %s describes %s", m_cfg.hyb_rom, sha, m_cfg.hyb, m_db.hyb_rom_sha1));
+	m_hyb->load_rom(image);
+
+	auto find_func = [this] (const std::string &name) {
+		for (int i = 0; i < int(m_db.functions.size()); i++)
+			if (m_db.functions[i].name == name)
+				return i;
+		return -1;
+	};
+	m_arm_func = find_func(m_cfg.arm_at);
+	if (m_arm_func < 0)
+		fatal_config("arm_at function '" + m_cfg.arm_at + "' is not in the function table");
+	m_vint_func = find_func("V_Int");
+	if (m_vint_func < 0)
+		fatal_config("V_Int is not in the function table");
+	for (auto &n : m_expect_reached)
+		if (find_func(n) < 0)
+			fatal_config("expect_reached: unknown function " + n);
+
+	m_nosync.assign(m_db.functions.size(), false);
+	for (int i = 0; i < int(m_db.functions.size()); i++)
+		m_nosync[i] = m_db.contract_for(i).nosync;
+
+	m_ctx[0].sys = m_ref.target();
+	m_ctx[0].name = "ref";
+	m_ctx[1].sys = m_hyb.target();
+	m_ctx[1].name = "hyb";
+	m_ctx[1].is_hyb = true;
+	for (int i = 0; i < 2; i++)
+	{
+		sysctx &c = m_ctx[i];
+		build_maps(c, c.is_hyb);
+		c.func_entries.assign(m_db.functions.size(), 0);
+		install_taps(c);
+		c.sys->maincpu().set_boundary_hook(
+				[this, i] (offs_t pc, u16 prev) { return on_boundary(i, pc, prev); },
+				c.bitmap.data(), true);
+		c.sys->set_irq_changed_callback([this] (s2v_mdsys_device &s) { irq_changed(s); });
+	}
+
+	m_sync_timer = timer_alloc(FUNC(s2verify_state::process), this);
+	m_watch_timer = timer_alloc(FUNC(s2verify_state::watchdog), this);
+
+	if (!m_cfg.record.empty())
+	{
+		m_record.open(m_cfg.record);
+		m_record << "# recorded by s2verify\narm event=" << m_cfg.arm_at << "\n";
+	}
+
+	if (machine().debug_flags & DEBUG_FLAG_ENABLED)
+		machine().debugger().console().register_command("s2v", CMDFLAG_NONE, 0, 3,
+				[this] (const std::vector<std::string_view> &p) { debug_command(p); });
+
+	machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate(&s2verify_state::print_summary, this));
+
+	m_enabled = true;
+	osd_printf_info("s2verify: mode=%s arm_at=%s functions=%u replaced=%u scenario=%s\n", m_cfg.mode, m_cfg.arm_at,
+			unsigned(m_db.functions.size()),
+			unsigned(std::count_if(m_db.functions.begin(), m_db.functions.end(), [] (auto &f) { return f.replaced; })),
+			m_cfg.scenario.empty() ? "(interactive)" : m_cfg.scenario);
+}
+
+void s2verify_state::machine_reset()
+{
+	for (auto &c : m_ctx)
+	{
+		c.stack.clear();
+		c.span_depth = 0;
+		c.queue.clear();
+		c.armed = false;
+		c.stopped = false;
+		c.seq = 0;
+		std::fill(std::begin(c.dirty), std::end(c.dirty), ~u64(0));
+		c.vdp_dirty = true;
+		c.sys->maincpu().set_irq_gate(false);
+	}
+	m_parked = false;
+	m_first_sync = true;
+	m_frame = 0;
+	m_frames_seen = 0;
+	m_watch_timer->adjust(attotime::from_hz(60), 0, attotime::from_hz(60));
+}
+
+//-------------------------------------------------
+//  event tracking (runs inside the 68000 hook)
+//-------------------------------------------------
+
+void s2verify_state::queue_event(sysctx &c, u8 kind, int func, u32 pc, u32 sp, bool abnormal)
+{
+	event e;
+	e.kind = kind;
+	e.func = func;
+	e.pc = pc;
+	e.sp = sp;
+	e.abnormal = abnormal;
+	e.seq = ++c.seq;
+	e.frame = m_frame;
+	c.queue.push_back(e);
+}
+
+void s2verify_state::update_gate(sysctx &c)
+{
+	bool closed = c.armed && (m_strict || c.span_depth > 0);
+	auto &cpu = c.sys->maincpu();
+	if (cpu.irq_gate_closed() != closed)
+		cpu.set_irq_gate(closed);
+}
+
+bool s2verify_state::unwind(sysctx &c, u32 sp, u32 pc, bool abnormal)
+{
+	bool any = false;
+	while (!c.stack.empty() && c.stack.back().entry_sp < sp)
+	{
+		frame_t fr = c.stack.back();
+		c.stack.pop_back();
+		bool const was_in_span = c.span_depth > 0;
+		if (fr.replaced)
+			c.span_depth--;
+		if (c.armed && (m_strict || was_in_span) && !m_nosync[fr.func])
+		{
+			queue_event(c, EV_EXIT, fr.func, pc, sp, abnormal);
+			any = true;
+		}
+	}
+	update_gate(c);
+	return any;
+}
+
+bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
+{
+	if (pc == c.guard_pc && sp == c.guard_sp)
+	{
+		// returning (rte) to an entry boundary where we forced an interrupt: already entered
+		c.guard_pc = ~0U;
+		return false;
+	}
+	c.guard_pc = ~0U;
+	auto it = m_db.func_by_start.find(pc);
+	if (it == m_db.func_by_start.end())
+		return false;
+	int const fi = it->second;
+	// A branch back to the start of the function we are already in, at the same stack depth, is a
+	// loop back-edge (e.g. NemDecRun's 'bra.s NemDecRun'), not a new call.
+	if (!c.stack.empty() && c.stack.back().func == fi && c.stack.back().entry_sp == sp)
+		return false;
+	bool const replaced = m_db.functions[fi].replaced;
+	bool const was_in_span = c.span_depth > 0;
+	c.stack.push_back({ fi, sp, replaced });
+	if (c.stack.size() > 4096)
+		c.stack.erase(c.stack.begin(), c.stack.begin() + 1024); // runaway protection
+	if (replaced)
+		c.span_depth++;
+	c.entries++;
+	if (c.armed || fi == m_arm_func)
+		c.func_entries[fi]++;
+	if (!c.armed)
+	{
+		if (fi != m_arm_func)
+		{
+			update_gate(c);
+			return false;
+		}
+		c.armed = true;
+		update_gate(c);
+		queue_event(c, EV_ENTRY, fi, pc, sp);
+		return true;
+	}
+	update_gate(c);
+	if (m_nosync[fi])
+		return false;
+	if (m_strict || was_in_span || c.span_depth > 0 || fi == m_vint_func)
+	{
+		queue_event(c, EV_ENTRY, fi, pc, sp);
+		return true;
+	}
+	return false;
+}
+
+bool s2verify_state::on_boundary(int idx, offs_t pc, u16 prev_op)
+{
+	if (!m_enabled || m_halted)
+		return false;
+	sysctx &c = m_ctx[idx];
+	u8 const f = c.flags[pc >> 1];
+	auto &cpu = c.sys->maincpu();
+	u32 const sp = u32(cpu.state_int(M68K_SP));
+	bool want_stop = false;
+
+	if (((prev_op & 0xfff8) == 0x4e70) || (f & F_START))
+		want_stop |= unwind(c, sp, pc, (prev_op & 0xfff8) != 0x4e70);
+	if (f & F_COVER)
+		c.coverage[pc]++;
+	if ((f & F_BODY) && c.armed)
+	{
+		c.bypass = true;
+		c.bypass_pc = pc;
+		want_stop = true;
+	}
+	if (f & F_START)
+		want_stop |= enter(c, pc, sp);
+	if ((f & F_IDLE) && c.armed && cpu.irq_gate_closed())
+	{
+		queue_event(c, EV_IDLE, c.stack.empty() ? -1 : c.stack.back().func, pc, sp);
+		want_stop = true;
+	}
+	if (!want_stop)
+		return false;
+	stop(c);
+	return true;
+}
+
+void s2verify_state::stop(sysctx &c)
+{
+	auto &cpu = c.sys->maincpu();
+	c.stopped = true;
+	c.arrival = cpu.local_time();
+	cpu.suspend(SUSPEND_REASON_HALT, true);
+	if (c.bypass)
+	{
+		halt_both();
+		m_sync_timer->adjust(attotime::zero);
+		return;
+	}
+	if (m_ctx[0].stopped && m_ctx[1].stopped)
+	{
+		// Rendezvous at the later of the two CPUs' current local times.  A CPU that stopped earlier
+		// has been eating cycles (stalled) and may already be past its arrival time; both resume at t,
+		// so the two systems stay on the same 68000 cycle.
+		// The Z80s are included because one of them may already have run ahead in the current
+		// timeslice; both Z80s then end at the same instruction boundary and both 68000s at the same
+		// cycle (the last 68000 cycle at or before t).
+		attotime t = std::max(m_ctx[0].sys->maincpu().local_time(), m_ctx[1].sys->maincpu().local_time());
+		t = std::max(t, std::max(m_ctx[0].sys->z80().local_time(), m_ctx[1].sys->z80().local_time()));
+		attotime const now = machine().time();
+		m_sync_timer->adjust(t > now ? t - now : attotime::zero);
+	}
+}
+
+void s2verify_state::resume(sysctx &c)
+{
+	c.stopped = false;
+	c.sys->maincpu().resume(SUSPEND_REASON_HALT);
+}
+
+void s2verify_state::halt_both()
+{
+	m_halted = true;
+	for (auto &c : m_ctx)
+		if (!c.sys->maincpu().suspended(SUSPEND_REASON_HALT))
+		{
+			c.sys->maincpu().suspend(SUSPEND_REASON_HALT, true);
+			c.stopped = true;
+		}
+}
+
+//-------------------------------------------------
+//  rendezvous processing (timer context, both CPUs stopped)
+//-------------------------------------------------
+
+std::string s2verify_state::event_text(const event &e) const
+{
+	std::string s = util::string_format("%s %s", ev_names[e.kind], func_name(e.func));
+	if (e.abnormal)
+		s += " (unwound)";
+	return s;
+}
+
+std::vector<std::string> s2verify_state::stack_names(const sysctx &c) const
+{
+	std::vector<std::string> v;
+	for (auto it = c.stack.rbegin(); it != c.stack.rend(); ++it)
+	{
+		auto &f = m_db.functions[it->func];
+		v.push_back(util::string_format("%s%s (sp=%06X)", f.name, f.replaced ? (c.is_hyb ? " [C:" + f.impl_name + "]" : " [replaced]").c_str() : "", it->entry_sp & 0xffffff));
+	}
+	return v;
+}
+
+TIMER_CALLBACK_MEMBER(s2verify_state::process)
+{
+	sysctx &r = m_ctx[0], &h = m_ctx[1];
+	if (m_finished)
+		return;
+	if (h.bypass || r.bypass)
+	{
+		sysctx &b = h.bypass ? h : r;
+		int f = m_db.function_containing(b.bypass_pc);
+		u32 retaddr = 0;
+		mismatch("BYPASS", util::string_format("%s executed inside the original asm body of replaced function %s at %s "
+				"(entry at %06X was bypassed); a branch or call targets an interior label. Stack: %s",
+				b.name, func_name(f), m_db.describe_rom(b.bypass_pc, false), f >= 0 ? m_db.functions[f].start : 0,
+				b.stack.empty() ? "(empty)" : stack_names(b)[0]), {}, retaddr);
+		return;
+	}
+	if (m_halted || !r.stopped || !h.stopped)
+		return;
+	if (m_parked)
+	{
+		handle_parked();
+		return;
+	}
+
+	event last;
+	bool matched = false;
+	while (!r.queue.empty() && !h.queue.empty())
+	{
+		event a = r.queue.front(), b = h.queue.front();
+		if (a.kind != b.kind || a.func != b.func)
+		{
+			mismatch("SEQUENCE", util::string_format("event streams diverged: ref produced %s, hyb produced %s",
+					event_text(a), event_text(b)), {}, 0);
+			return;
+		}
+		r.queue.pop_front();
+		h.queue.pop_front();
+		for (sysctx *c : { &r, &h })
+		{
+			c->history.push_back(c == &r ? a : b);
+			if (c->history.size() > 256)
+				c->history.pop_front();
+		}
+		last = a;
+		matched = true;
+		m_events_matched++;
+	}
+	if (!r.queue.empty() || !h.queue.empty())
+	{
+		// One side produced more events at this boundary; let the other catch up.
+		if (r.queue.empty())
+			resume(r);
+		if (h.queue.empty())
+			resume(h);
+		return;
+	}
+	if (!matched)
+	{
+		resume(r);
+		resume(h);
+		return;
+	}
+	full_sync(last);
+}
+
+void s2verify_state::full_sync(const event &last)
+{
+	sysctx &r = m_ctx[0], &h = m_ctx[1];
+	m_full_syncs++;
+	m_one_sided = 0;
+	if (m_cfg.trace_events)
+		osd_printf_info("s2v: sync %u frame %u %s @%s\n", unsigned(m_full_syncs), m_frame, event_text(last), machine().time().as_string(9));
+
+	std::vector<diff_entry> diffs;
+	u32 total = 0;
+	if (!compare_state(last, diffs, total))
+	{
+		bool regs_only = std::all_of(diffs.begin(), diffs.end(), [] (auto &d) { return d.area == "REG"; });
+		mismatch(regs_only ? "REGS" : "STATE", util::string_format("state differs at %s", event_text(last)), std::move(diffs), total);
+		return;
+	}
+	m_first_sync = false;
+	m_last_good.valid = true;
+	m_last_good.ev = last;
+	m_last_good.frame = m_frame;
+	m_last_good.sync = m_full_syncs;
+	m_last_good.time = machine().time();
+	m_last_good.ref_stack = stack_names(r);
+	m_last_good.hyb_stack = stack_names(h);
+
+	if (last.kind == EV_ENTRY && last.func == m_vint_func)
+	{
+		on_frame();
+		if (m_finished || m_halted)
+			return;
+	}
+
+	auto &rc = r.sys->maincpu(), &hc = h.sys->maincpu();
+	if (rc.irq_gate_closed() || hc.irq_gate_closed())
+	{
+		int const lr = rc.acceptable_irq_level(), lh = hc.acceptable_irq_level();
+		if (lr != lh)
+		{
+			mismatch("IRQ", util::string_format("pending interrupt differs at %s: ref level %d, hyb level %d", event_text(last), lr, lh), {}, 0);
+			return;
+		}
+		if (lr)
+		{
+			take_irq_both(&last);
+			return;
+		}
+		if (last.kind == EV_IDLE)
+		{
+			// The idle point is the loop head, reached before the loop condition is evaluated.
+			// Let both systems run one more iteration; park only if they come straight back.
+			if (!(m_last_idle_sync + 1 == m_full_syncs && m_last_idle_pc == last.pc))
+			{
+				m_last_idle_sync = m_full_syncs;
+				m_last_idle_pc = last.pc;
+				resume(r);
+				resume(h);
+				return;
+			}
+			m_parked = true;
+			m_parked_checks = 0;
+			m_irq_grace = false;
+			return; // stay stopped until an interrupt arrives (irq_changed)
+		}
+	}
+	resume(r);
+	resume(h);
+}
+
+void s2verify_state::take_irq_both(const event *last)
+{
+	for (auto &c : m_ctx)
+	{
+		auto &cpu = c.sys->maincpu();
+		if (last && last->kind == EV_ENTRY)
+		{
+			c.guard_pc = cpu.pc() & 0xffffff;
+			c.guard_sp = u32(cpu.state_int(M68K_SP));
+		}
+		cpu.take_irq_at_boundary();
+	}
+	m_parked = false;
+	resume(m_ctx[0]);
+	resume(m_ctx[1]);
+}
+
+void s2verify_state::handle_parked()
+{
+	int const lr = m_ctx[0].sys->maincpu().acceptable_irq_level();
+	int const lh = m_ctx[1].sys->maincpu().acceptable_irq_level();
+	if (lr == lh)
+	{
+		m_irq_grace = false;
+		if (lr)
+			take_irq_both(nullptr);
+		return;
+	}
+	if (!m_irq_grace)
+	{
+		// The two VDPs assert at the same emulated time but in sequence; give the other a moment.
+		m_irq_grace = true;
+		m_sync_timer->adjust(attotime::from_usec(80));
+		return;
+	}
+	mismatch("IRQ", util::string_format("while idle, interrupt became pending in one system only: ref level %d, hyb level %d", lr, lh), {}, 0);
+}
+
+void s2verify_state::irq_changed(s2v_mdsys_device &)
+{
+	if (m_parked && !m_finished && !m_halted)
+		m_sync_timer->adjust(attotime::zero);
+}
+
+TIMER_CALLBACK_MEMBER(s2verify_state::watchdog)
+{
+	if (m_finished || m_halted || !m_enabled)
+		return;
+	if (m_parked)
+	{
+		if (++m_parked_checks > m_cfg.starvation_frames * 2)
+			mismatch("IRQ_STARVATION", "both systems are parked at an idle point but no interrupt has arrived for several frames "
+					"(interrupts disabled or masked while waiting?)", {}, 0);
+		return;
+	}
+	bool const synced = m_full_syncs != m_last_full_sync_count;
+	for (auto &c : m_ctx)
+	{
+		auto &cpu = c.sys->maincpu();
+		// Any rendezvous since the last tick would have delivered a pending interrupt, so only a
+		// stretch with no rendezvous at all counts as starvation.
+		if (!synced && !c.stopped && cpu.irq_gate_closed() && cpu.acceptable_irq_level())
+		{
+			if (++c.starve == m_cfg.starvation_frames + 1)
+			{
+				// Long-running code with no function boundary (e.g. a decompressor) legitimately delays
+				// a gated interrupt; that is symmetric between the two systems, so by default it is only
+				// a warning.  A busy-wait that can never end is caught as a HANG or by the idle watchdog.
+				std::string where = m_db.describe_rom(cpu.pc(), c.is_hyb);
+				if (!m_cfg.starvation_is_error)
+				{
+					if (m_soft_warnings.size() < 50)
+						m_soft_warnings.push_back(util::string_format("frame %u: %s held a pending interrupt for %u+ frames at %s (no function boundary to deliver it)",
+								m_frame, c.name, c.starve, where));
+					continue;
+				}
+				mismatch("IRQ_STARVATION", util::string_format("%s has had an interrupt pending for %u frames with no function boundary "
+						"or idle point to deliver it at; PC is %s. If this is a busy-wait loop, add an idle point "
+						"(meta/idle_points.json, or call s2v_idle from C).", c.name, c.starve, m_db.describe_rom(cpu.pc(), c.is_hyb)), {}, 0);
+				return;
+			}
+		}
+		else
+			c.starve = 0;
+	}
+	bool const one_sided = m_ctx[0].stopped != m_ctx[1].stopped;
+	if (one_sided && m_full_syncs == m_last_full_sync_count)
+	{
+		if (++m_one_sided > 10 * 1)
+		{
+			sysctx &run = m_ctx[0].stopped ? m_ctx[1] : m_ctx[0];
+			sysctx &wait = m_ctx[0].stopped ? m_ctx[0] : m_ctx[1];
+			mismatch("HANG", util::string_format("%s has been waiting at %s for 10 frames while %s runs without reaching the "
+					"matching event; %s PC is %s", wait.name, wait.queue.empty() ? "?" : event_text(wait.queue.front()),
+					run.name, run.name, m_db.describe_rom(run.sys->maincpu().pc(), run.is_hyb)), {}, 0);
+		}
+	}
+	else
+		m_one_sided = 0;
+	m_last_full_sync_count = m_full_syncs;
+}
+
+void s2verify_state::on_frame()
+{
+	// The arm V_Int (first sync) is frame 0.
+	if (m_frames_seen++)
+		m_frame++;
+
+	u8 pads[2] = { m_cur_pad[0], m_cur_pad[1] };
+	if (m_have_scenario)
+	{
+		for (auto &pc : m_pad_changes)
+			if (pc.frame <= m_frame)
+				pads[pc.port] = pc.buttons;
+	}
+	else
+	{
+		for (int p = 0; p < 2; p++)
+		{
+			u32 v = ~m_pads[p]->read() & 0xff; // active low input port -> active high
+			pads[p] = v;
+		}
+	}
+	for (int p = 0; p < 2; p++)
+	{
+		if (pads[p] != m_cur_pad[p] && m_record.is_open())
+			m_record << "at " << m_frame << " pad" << (p + 1) << " " << buttons_text(pads[p]) << "\n";
+		m_cur_pad[p] = pads[p];
+		m_ref->set_pad(p, pads[p]);
+		m_hyb->set_pad(p, pads[p]);
+	}
+	for (auto &pk : m_pokes)
+		if (pk.frame == m_frame)
+			for (auto &c : m_ctx)
+			{
+				address_space &space = c.sys->maincpu().space(AS_PROGRAM);
+				if (pk.size == 1) space.write_byte(pk.addr, pk.value);
+				else if (pk.size == 2) space.write_word(pk.addr, pk.value);
+				else space.write_dword(pk.addr, pk.value);
+			}
+
+	if (m_cfg.deep_compare_every_frames && (m_frame % m_cfg.deep_compare_every_frames) == 0)
+	{
+		std::vector<diff_entry> diffs;
+		u32 total = 0;
+		compare_z80(diffs, total);
+		if (total)
+		{
+			if (m_cfg.compare_z80)
+			{
+				mismatch("STATE", util::string_format("Z80 RAM differs at frame %u", m_frame), std::move(diffs), total);
+				return;
+			}
+			if (m_soft_warnings.size() < 50)
+				m_soft_warnings.push_back(util::string_format("frame %u: Z80 RAM differs in %u bytes (first at %s)", m_frame, total, diffs[0].where));
+		}
+	}
+
+	if ((m_end_frame && m_frame >= m_end_frame) || (m_cfg.max_frames && m_frame >= m_cfg.max_frames))
+	{
+		// expectations
+		for (auto &n : m_expect_reached)
+		{
+			for (int i = 0; i < int(m_db.functions.size()); i++)
+				if (m_db.functions[i].name == n && !m_ctx[0].func_entries[i])
+				{
+					m_mismatch_kind = "NOT_REACHED";
+					m_mismatch_text = "expect_reached: " + n + " was never entered after arming";
+					finish("fail");
+					return;
+				}
+		}
+		finish("pass");
+	}
+}
+
+//-------------------------------------------------
+//  comparison
+//-------------------------------------------------
+
+bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &diffs, u32 &total)
+{
+	sysctx &r = m_ctx[0], &h = m_ctx[1];
+	auto &rc = r.sys->maincpu(), &hc = h.sys->maincpu();
+	auto add = [&] (const char *area, const std::string &where, u32 addr, u32 a, u32 b) {
+		total++;
+		if (diffs.size() < 256)
+			diffs.push_back({ area, where, addr, a, b });
+	};
+
+	bool const sp_comparable = r.span_depth == 0 && h.span_depth == 0;
+	u32 const rsp = u32(rc.state_int(M68K_SP)), hsp = u32(hc.state_int(M68K_SP));
+
+	// --- registers
+	if (!m_first_sync)
+	{
+		const contract &k = m_db.contract_for(last.func);
+		u16 mask = last.kind == EV_ENTRY ? k.in : last.kind == EV_EXIT ? k.out : 0;
+		mask &= 0x7fff; // a7 handled below
+		for (int i = 0; i < 15; i++)
+			if (BIT(mask, i))
+			{
+				u32 a = u32(rc.state_int(M68K_D0 + i)), b = u32(hc.state_int(M68K_D0 + i));
+				if (a != b)
+					add("REG", reg_name(i), i, a, b);
+			}
+		if (sp_comparable && rsp != hsp)
+			add("REG", "sp", 15, rsp, hsp);
+		u32 const rsr = u32(rc.state_int(M68K_SR)), hsr = u32(hc.state_int(M68K_SR));
+		bool const ccr = (last.kind == EV_ENTRY && k.ccr_in) || (last.kind == EV_EXIT && k.ccr_out);
+		u32 const srmask = ccr ? 0xff1f : 0xff00;
+		if ((rsr & srmask) != (hsr & srmask))
+			add("REG", ccr ? "sr" : "sr (system byte)", 16, rsr, hsr);
+		u32 const rpc = rc.pc() & 0xffffff, hpc = hc.pc() & 0xffffff;
+		bool const hpc_in_c = m_db.new_code_end && hpc >= m_db.new_code_start && hpc < m_db.new_code_end;
+		if (rpc != hpc && !hpc_in_c)
+			add("REG", "pc", 17, rpc, hpc);
+	}
+
+	// --- RAM
+	u64 dirty[16];
+	for (int i = 0; i < 16; i++)
+	{
+		dirty[i] = r.dirty[i] | h.dirty[i];
+		r.dirty[i] = h.dirty[i] = 0;
+	}
+	if (m_first_sync)
+		std::fill(std::begin(dirty), std::end(dirty), ~u64(0));
+	auto ignored = [&] (u32 a24) -> bool {
+		for (auto &g : m_db.compare_ignore)
+			if (a24 >= g.start && a24 < g.end)
+			{
+				if (g.rule == "stack" && sp_comparable && rsp == hsp && a24 >= (rsp & 0xffffff))
+					return false; // live stack, compared when both are outside replaced code
+				return true;
+			}
+		for (auto &g : m_cfg.extra_ignore)
+			if (a24 >= g.start && a24 < g.end)
+				return true;
+		return false;
+	};
+	u16 const *rr = r.sys->ram(), *hr = h.sys->ram();
+	for (int blk = 0; blk < 1024; blk++)
+	{
+		if (!BIT(dirty[blk >> 6], blk & 63))
+			continue;
+		u32 const w0 = blk * 32;
+		if (!memcmp(rr + w0, hr + w0, 64))
+			continue;
+		for (u32 w = w0; w < w0 + 32; w++)
+			if (rr[w] != hr[w])
+				for (int b = 0; b < 2; b++)
+				{
+					u32 const a = 0xff0000 | (w * 2 + b);
+					u8 const x = b ? rr[w] & 0xff : rr[w] >> 8, y = b ? hr[w] & 0xff : hr[w] >> 8;
+					if (x != y && !ignored(a))
+						add("RAM", m_db.describe_ram(a), a, x, y);
+				}
+	}
+
+	// --- VDP
+	auto const vr = r.sys->vdp().get_verify_state(), vh = h.sys->vdp().get_verify_state();
+	if (r.vdp_dirty || h.vdp_dirty || m_first_sync)
+	{
+		for (u32 i = 0; i < vr.vram_words; i++)
+			if (vr.vram[i] != vh.vram[i])
+				add("VRAM", m_db.describe_vram(i * 2), i * 2, vr.vram[i], vh.vram[i]);
+		for (u32 i = 0; i < vr.cram_words; i++)
+			if (vr.cram[i] != vh.cram[i])
+				add("CRAM", util::string_format("palette line %u color %u", i / 16, i % 16), i * 2, vr.cram[i], vh.cram[i]);
+		for (u32 i = 0; i < vr.vsram_words; i++)
+			if (vr.vsram[i] != vh.vsram[i])
+				add("VSRAM", util::string_format("VSRAM $%02X", i * 2), i * 2, vr.vsram[i], vh.vsram[i]);
+		for (u32 i = 0; i < 24; i++)
+			if (vr.regs[i] != vh.regs[i])
+				add("VDPREG", util::string_format("VDP register $%02X", i), i, vr.regs[i], vh.regs[i]);
+		for (u32 i = 0; i < vr.sat_cache_words; i++)
+			if (vr.sat_cache[i] != vh.sat_cache[i])
+				add("VDP", util::string_format("internal sprite table cache word %u", i), i, vr.sat_cache[i], vh.sat_cache[i]);
+		r.vdp_dirty = h.vdp_dirty = false;
+	}
+	if (vr.code != vh.code) add("VDP", "command code", 0, vr.code, vh.code);
+	if (vr.address != vh.address) add("VDP", "address register", 0, vr.address, vh.address);
+	if (vr.command_pending != vh.command_pending) add("VDP", "command pending (first word written)", 0, vr.command_pending, vh.command_pending);
+	if (vr.vram_fill_pending != vh.vram_fill_pending) add("VDP", "VRAM fill pending", 0, vr.vram_fill_pending, vh.vram_fill_pending);
+	if (vr.irq6_pending != vh.irq6_pending) add("VDP", "vertical interrupt pending", 0, vr.irq6_pending, vh.irq6_pending);
+	if (vr.irq4_pending != vh.irq4_pending) add("VDP", "horizontal interrupt pending", 0, vr.irq4_pending, vh.irq4_pending);
+	if (vr.irq4counter != vh.irq4counter) add("VDP", "H-int counter", 0, vr.irq4counter, vh.irq4counter);
+	if (vr.scanline_counter != vh.scanline_counter) add("VDP", "scanline (time alignment)", 0, vr.scanline_counter, vh.scanline_counter);
+	if (vr.vblank_flag != vh.vblank_flag) add("VDP", "vblank flag (time alignment)", 0, vr.vblank_flag, vh.vblank_flag);
+
+	// --- timing alignment (both 68000s must resume on the same cycle)
+	if (rc.total_cycles() != hc.total_cycles())
+		add("TIME", "68000 total cycles", 0, u32(rc.total_cycles()), u32(hc.total_cycles()));
+	if (r.sys->z80().pc() != h.sys->z80().pc())
+		add("Z80", "Z80 PC", 0, r.sys->z80().pc(), h.sys->z80().pc());
+	if (r.sys->z80().total_cycles() != h.sys->z80().total_cycles())
+		add("TIME", "Z80 total cycles", 0, u32(r.sys->z80().total_cycles()), u32(h.sys->z80().total_cycles()));
+
+	// --- Z80 bus state (hard)
+	if (r.sys->z80_has_bus() != h.sys->z80_has_bus()) add("Z80", "Z80 bus request state", 0, r.sys->z80_has_bus(), h.sys->z80_has_bus());
+	if (r.sys->z80_is_reset() != h.sys->z80_is_reset()) add("Z80", "Z80 reset state", 0, r.sys->z80_is_reset(), h.sys->z80_is_reset());
+	if (r.sys->z80_bank() != h.sys->z80_bank()) add("Z80", "Z80 68k bank", 0, r.sys->z80_bank(), h.sys->z80_bank());
+
+	return total == 0;
+}
+
+void s2verify_state::compare_z80(std::vector<diff_entry> &diffs, u32 &total)
+{
+	u8 const *a = m_ref->z80_ram(), *b = m_hyb->z80_ram();
+	if (!memcmp(a, b, 0x2000))
+		return;
+	for (u32 i = 0; i < 0x2000; i++)
+		if (a[i] != b[i])
+		{
+			total++;
+			if (diffs.size() < 256)
+				diffs.push_back({ "Z80RAM", util::string_format("Z80 RAM $%04X", i), i, a[i], b[i] });
+		}
+}
+
+//-------------------------------------------------
+//  results
+//-------------------------------------------------
+
+void s2verify_state::mismatch(const std::string &kind, const std::string &text, std::vector<diff_entry> diffs, u32 total)
+{
+	if (m_finished)
+		return;
+	halt_both();
+	m_mismatch_kind = kind;
+	m_mismatch_text = text;
+	m_diffs = std::move(diffs);
+	m_total_diffs = total;
+	if (m_cfg.on_mismatch == "break" && (machine().debug_flags & DEBUG_FLAG_ENABLED))
+	{
+		m_status = "fail";
+		write_report();
+		print_summary();
+		machine().debugger().console().printf("s2verify: %s mismatch; both systems are halted. Type 's2v' for commands.\n", kind);
+		machine().debug_break();
+		return;
+	}
+	finish("fail");
+}
+
+void s2verify_state::finish(const std::string &status)
+{
+	if (m_finished)
+		return;
+	m_finished = true;
+	m_status = status;
+	halt_both();
+	write_report();
+	machine().schedule_exit();
+}
+
+static std::string json_escape(const std::string &s)
+{
+	std::string o;
+	for (char ch : s)
+	{
+		switch (ch)
+		{
+		case '"': o += "\\\""; break;
+		case '\\': o += "\\\\"; break;
+		case '\n': o += "\\n"; break;
+		case '\t': o += "\\t"; break;
+		default:
+			if (u8(ch) < 0x20) o += util::string_format("\\u%04x", u8(ch));
+			else o += ch;
+		}
+	}
+	return o;
+}
+
+void s2verify_state::write_report()
+{
+	if (m_cfg.report.empty())
+		return;
+	auto q = [] (const std::string &s) { return "\"" + json_escape(s) + "\""; };
+	auto strlist = [&] (const std::vector<std::string> &v) {
+		std::string s = "[";
+		for (size_t i = 0; i < v.size(); i++)
+			s += (i ? ", " : "") + q(v[i]);
+		return s + "]";
+	};
+	auto evjson = [&] (const event &e) {
+		return util::string_format("{\"kind\": \"%s\", \"function\": %s, \"pc\": \"0x%06X\", \"sp\": \"0x%06X\", \"seq\": %u, \"frame\": %u%s}",
+				ev_names[e.kind], q(func_name(e.func)), e.pc & 0xffffff, e.sp & 0xffffff, unsigned(e.seq), e.frame, e.abnormal ? ", \"unwound\": true" : "");
+	};
+	std::ostringstream o;
+	o << "{\n";
+	o << " \"status\": " << q(m_status) << ",\n";
+	o << " \"mode\": " << q(m_cfg.mode) << ",\n";
+	o << " \"frames\": " << m_frame << ",\n";
+	o << " \"full_syncs\": " << m_full_syncs << ",\n";
+	o << " \"events_matched\": " << m_events_matched << ",\n";
+	o << " \"emulated_time\": " << q(machine().time().as_string(6)) << ",\n";
+	if (!m_mismatch_kind.empty())
+	{
+		o << " \"mismatch\": {\n";
+		o << "  \"kind\": " << q(m_mismatch_kind) << ",\n";
+		o << "  \"text\": " << q(m_mismatch_text) << ",\n";
+		o << "  \"frame\": " << m_frame << ",\n";
+		o << "  \"total_diffs\": " << m_total_diffs << ",\n";
+		o << "  \"diffs\": [";
+		for (size_t i = 0; i < m_diffs.size(); i++)
+		{
+			auto &d = m_diffs[i];
+			o << (i ? ",\n   " : "\n   ") << util::string_format("{\"area\": %s, \"where\": %s, \"addr\": \"0x%06X\", \"ref\": \"0x%X\", \"hyb\": \"0x%X\"}",
+					q(d.area), q(d.where), d.addr, d.ref, d.hyb);
+		}
+		o << "\n  ],\n";
+		for (int i = 0; i < 2; i++)
+		{
+			auto &c = m_ctx[i];
+			auto &cpu = c.sys->maincpu();
+			o << "  \"" << c.name << "\": {\"pc\": " << q(util::string_format("0x%06X", cpu.pc() & 0xffffff)) << ", \"pc_sym\": " << q(m_db.describe_rom(cpu.pc(), c.is_hyb))
+					<< ", \"pending\": [";
+			for (size_t j = 0; j < c.queue.size(); j++)
+				o << (j ? ", " : "") << evjson(c.queue[j]);
+			o << "], \"stack\": " << strlist(stack_names(c)) << ", \"regs\": {";
+			for (int r = 0; r < 16; r++)
+				o << (r ? ", " : "") << "\"" << (r == 15 ? std::string("sp") : reg_name(r)) << "\": \"" << util::string_format("0x%08X", u32(cpu.state_int(r == 15 ? M68K_SP : M68K_D0 + r))) << "\"";
+			o << ", \"sr\": \"" << util::string_format("0x%04X", u32(cpu.state_int(M68K_SR))) << "\"}, \"recent_events\": [";
+			size_t start = c.history.size() > 32 ? c.history.size() - 32 : 0;
+			for (size_t j = start; j < c.history.size(); j++)
+				o << (j > start ? ",\n    " : "\n    ") << evjson(c.history[j]);
+			o << "]}" << (i == 0 ? ",\n" : "\n");
+		}
+		o << " },\n";
+	}
+	if (m_last_good.valid)
+	{
+		o << " \"last_good\": {\"event\": " << evjson(m_last_good.ev) << ", \"frame\": " << m_last_good.frame << ", \"sync\": " << m_last_good.sync
+				<< ", \"time\": " << q(m_last_good.time.as_string(9)) << ",\n  \"ref_stack\": " << strlist(m_last_good.ref_stack)
+				<< ",\n  \"hyb_stack\": " << strlist(m_last_good.hyb_stack) << "},\n";
+	}
+	o << " \"soft_warnings\": " << strlist(m_soft_warnings) << ",\n";
+	o << " \"coverage\": {";
+	bool first = true;
+	for (auto &f : m_db.functions)
+	{
+		if (!f.replaced)
+			continue;
+		u32 total = 0, hit = 0;
+		for (u32 a = f.start + 2; a < f.end; a += 2)
+		{
+			// count instruction starts seen; approximate total as distinct addresses seen plus never-seen words
+			auto it = m_ctx[0].coverage.find(a);
+			if (it != m_ctx[0].coverage.end())
+				hit++;
+			total++;
+		}
+		auto it0 = m_ctx[0].coverage.find(f.start + 2);
+		o << (first ? "\n  " : ",\n  ") << q(f.name) << ": {\"body_instructions_hit\": " << hit << ", \"body_words\": " << total
+				<< ", \"first_body_instruction_count\": " << (it0 != m_ctx[0].coverage.end() ? it0->second : 0) << "}";
+		first = false;
+	}
+	o << "\n }\n}\n";
+	std::ofstream f(m_cfg.report);
+	f << o.str();
+}
+
+void s2verify_state::print_summary()
+{
+	if (!m_enabled)
+		return;
+	if (m_status == "running")
+	{
+		m_status = "incomplete";
+		write_report();
+	}
+	osd_printf_info("s2verify: %s after %u frames, %u syncs, %u events matched\n", m_status, m_frame, unsigned(m_full_syncs), unsigned(m_events_matched));
+	if (!m_mismatch_kind.empty())
+	{
+		osd_printf_info("s2verify: %s: %s\n", m_mismatch_kind, m_mismatch_text);
+		if (m_last_good.valid)
+			osd_printf_info("s2verify: last good sync #%u at frame %u: %s\n", unsigned(m_last_good.sync), m_last_good.frame, event_text(m_last_good.ev));
+		for (size_t i = 0; i < m_diffs.size() && i < 20; i++)
+		{
+			auto &d = m_diffs[i];
+			osd_printf_info("  %-6s %-48s ref=%X hyb=%X\n", d.area, d.where, d.ref, d.hyb);
+		}
+		if (m_total_diffs > 20)
+			osd_printf_info("  ... %u differences in total\n", m_total_diffs);
+		for (auto &c : m_ctx)
+		{
+			auto names = stack_names(c);
+			osd_printf_info("s2verify: %s PC %s, stack:", c.name, m_db.describe_rom(c.sys->maincpu().pc(), c.is_hyb));
+			for (size_t i = 0; i < names.size() && i < 8; i++)
+				osd_printf_info(" %s%s", i ? "<- " : "", names[i]);
+			osd_printf_info("\n");
+		}
+	}
+	if (!m_cfg.report.empty())
+		osd_printf_info("s2verify: report written to %s\n", m_cfg.report);
+}
+
+void s2verify_state::debug_command(const std::vector<std::string_view> &params)
+{
+	auto &con = machine().debugger().console();
+	std::string sub = params.empty() ? "status" : std::string(params[0]);
+	if (sub == "status")
+	{
+		con.printf("mode %s, status %s, frame %u, syncs %u, events matched %u\n", m_cfg.mode, m_status, m_frame, unsigned(m_full_syncs), unsigned(m_events_matched));
+		if (!m_mismatch_kind.empty())
+			con.printf("%s: %s\n", m_mismatch_kind, m_mismatch_text);
+		if (m_last_good.valid)
+			con.printf("last good sync #%u frame %u: %s\n", unsigned(m_last_good.sync), m_last_good.frame, event_text(m_last_good.ev));
+	}
+	else if (sub == "diff")
+	{
+		std::vector<diff_entry> d;
+		u32 total = 0;
+		event e = m_last_good.ev;
+		bool fs = m_first_sync;
+		m_first_sync = true; // full compare
+		for (auto &c : m_ctx) std::fill(std::begin(c.dirty), std::end(c.dirty), ~u64(0));
+		compare_state(e, d, total);
+		m_first_sync = fs;
+		for (auto &x : d)
+			con.printf("%-6s %-48s ref=%X hyb=%X\n", x.area, x.where, x.ref, x.hyb);
+		con.printf("%u differences\n", total);
+	}
+	else if (sub == "stack")
+	{
+		for (auto &c : m_ctx)
+		{
+			con.printf("%s: PC %s\n", c.name, m_db.describe_rom(c.sys->maincpu().pc(), c.is_hyb));
+			for (auto &n : stack_names(c))
+				con.printf("    %s\n", n);
+		}
+	}
+	else if (sub == "events")
+	{
+		size_t n = params.size() > 1 ? strtoul(std::string(params[1]).c_str(), nullptr, 0) : 20;
+		for (auto &c : m_ctx)
+		{
+			con.printf("%s:\n", c.name);
+			size_t start = c.history.size() > n ? c.history.size() - n : 0;
+			for (size_t j = start; j < c.history.size(); j++)
+				con.printf("  #%u f%u %s\n", unsigned(c.history[j].seq), c.history[j].frame, event_text(c.history[j]));
+			for (auto &e : c.queue)
+				con.printf("  (pending) %s\n", event_text(e));
+		}
+	}
+	else if (sub == "sym" && params.size() > 1)
+	{
+		u32 a = strtoul(std::string(params[1]).c_str(), nullptr, 16);
+		con.printf("ref: %s  hyb: %s\n", m_db.describe_rom(a, false), m_db.describe_rom(a, true));
+	}
+	else
+		con.printf("s2v status | diff | stack | events [n] | sym <hexaddr>\n");
+}
+
+//-------------------------------------------------
+//  machine config
+//-------------------------------------------------
+
+INPUT_PORTS_START( s2verify )
+	PORT_START("PAD1")
+	PORT_BIT( 0x0001, IP_ACTIVE_LOW, IPT_JOYSTICK_UP )    PORT_8WAY PORT_PLAYER(1)
+	PORT_BIT( 0x0002, IP_ACTIVE_LOW, IPT_JOYSTICK_DOWN )  PORT_8WAY PORT_PLAYER(1)
+	PORT_BIT( 0x0004, IP_ACTIVE_LOW, IPT_JOYSTICK_LEFT )  PORT_8WAY PORT_PLAYER(1)
+	PORT_BIT( 0x0008, IP_ACTIVE_LOW, IPT_JOYSTICK_RIGHT ) PORT_8WAY PORT_PLAYER(1)
+	PORT_BIT( 0x0010, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_PLAYER(1) PORT_NAME("%p B")
+	PORT_BIT( 0x0020, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(1) PORT_NAME("%p C")
+	PORT_BIT( 0x0040, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(1) PORT_NAME("%p A")
+	PORT_BIT( 0x0080, IP_ACTIVE_LOW, IPT_START )   PORT_PLAYER(1)
+
+	PORT_START("PAD2")
+	PORT_BIT( 0x0001, IP_ACTIVE_LOW, IPT_JOYSTICK_UP )    PORT_8WAY PORT_PLAYER(2)
+	PORT_BIT( 0x0002, IP_ACTIVE_LOW, IPT_JOYSTICK_DOWN )  PORT_8WAY PORT_PLAYER(2)
+	PORT_BIT( 0x0004, IP_ACTIVE_LOW, IPT_JOYSTICK_LEFT )  PORT_8WAY PORT_PLAYER(2)
+	PORT_BIT( 0x0008, IP_ACTIVE_LOW, IPT_JOYSTICK_RIGHT ) PORT_8WAY PORT_PLAYER(2)
+	PORT_BIT( 0x0010, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_PLAYER(2) PORT_NAME("%p B")
+	PORT_BIT( 0x0020, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(2) PORT_NAME("%p C")
+	PORT_BIT( 0x0040, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(2) PORT_NAME("%p A")
+	PORT_BIT( 0x0080, IP_ACTIVE_LOW, IPT_START )   PORT_PLAYER(2)
+INPUT_PORTS_END
+
+void s2verify_state::s2verify(machine_config &config)
+{
+	S2V_MDSYS(config, m_ref);
+	S2V_MDSYS(config, m_hyb);
+}
+
+ROM_START( s2verify )
+ROM_END
+
+} // anonymous namespace
+
+//    YEAR  NAME      PARENT  COMPAT  MACHINE   INPUT     CLASS           INIT        COMPANY       FULLNAME                                   FLAGS
+CONS( 2026, s2verify, 0,      0,      s2verify, s2verify, s2verify_state, empty_init, "s2c",        "Sonic 2 asm/C lockstep verifier",         MACHINE_SUPPORTS_SAVE )
