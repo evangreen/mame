@@ -513,6 +513,7 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 	if (d.HasMember("stop_after_mismatches")) cfg.stop_after_mismatches = num(d["stop_after_mismatches"]);
 	if (d.HasMember("max_frames")) cfg.max_frames = num(d["max_frames"]);
 	if (d.HasMember("deep_compare_every_frames")) cfg.deep_compare_every_frames = num(d["deep_compare_every_frames"]);
+	if (d.HasMember("hang_frames")) cfg.hang_frames = num(d["hang_frames"]);
 	if (d.HasMember("starvation_frames")) cfg.starvation_frames = num(d["starvation_frames"]);
 	if (d.HasMember("starvation_is_error") && d["starvation_is_error"].IsBool()) cfg.starvation_is_error = d["starvation_is_error"].GetBool();
 	if (d.HasMember("compare_z80") && d["compare_z80"].IsBool()) cfg.compare_z80 = d["compare_z80"].GetBool();
@@ -521,6 +522,7 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 	cfg.checkpoint_dir = str(d, "checkpoint_dir").empty() ? "" : join_path(cfg.base_dir, str(d, "checkpoint_dir"));
 	if (d.HasMember("trace_from_sync")) cfg.trace_from_sync = num(d["trace_from_sync"]);
 	cfg.trace_dir = str(d, "trace_dir").empty() ? "" : join_path(cfg.base_dir, str(d, "trace_dir"));
+	cfg.profile = str(d, "profile").empty() ? "" : join_path(cfg.base_dir, str(d, "profile"));
 	if (d.HasMember("trace_max_lines")) cfg.trace_max_lines = num(d["trace_max_lines"]);
 	if (d.HasMember("debug_probe_from")) cfg.debug_probe_from = num(d["debug_probe_from"]);
 	if (d.HasMember("debug_nogate") && d["debug_nogate"].IsBool()) cfg.debug_nogate = d["debug_nogate"].GetBool();

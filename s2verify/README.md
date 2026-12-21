@@ -40,7 +40,11 @@ Config keys: `ref_rom`, `hyb_rom`, `syms` (s2.syms.json), `hyb` (hybrid side fil
 `scenario`, `report`, `record`, `mode` (`focused` | `strict`), `arm_at` (default `EntryPoint`),
 `on_mismatch` (`exit` | `break`), `max_frames`, `starvation_frames`, `starvation_is_error`,
 `compare_z80`, `trace_events`, `ignore` (extra RAM ranges), `checkpoint_every_frames`, `checkpoint_dir`,
-`checkpoint_keep`, `trace_from_sync`, `trace_dir`, `trace_max_lines`.
+`checkpoint_keep`, `trace_from_sync`, `trace_dir`, `trace_max_lines`, `hang_frames` (default 600), `profile`
+(profile mode: per-function statistics, coverage and RAM attribution for the reference CPU, written to that path).
+
+Scenario directives: `at <frame>[..<frame>] pad1|pad2 <buttons>`, `at <frame> poke.b|w|l <sym> <value>`,
+`at_entry <Function> [nth] poke.b|w|l <sym> <value>`, `arm event=<Function>`, `expect_reached <Function>...`, `end <frame>`.
 
 ## Code map
 

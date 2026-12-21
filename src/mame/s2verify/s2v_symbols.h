@@ -67,6 +67,7 @@ struct run_config
 	u32 max_frames = 0;                    // 0 = unlimited (scenario 'end' also stops)
 	u32 deep_compare_every_frames = 1;
 	u32 starvation_frames = 3;
+	u32 hang_frames = 600;                 // one system waiting this many frames (1/60 s) for the other = HANG
 	bool starvation_is_error = false;
 	bool compare_z80 = false;              // Z80 RAM differences are hard errors (soft otherwise)
 	bool trace_events = false;
@@ -77,7 +78,8 @@ struct run_config
 	std::string checkpoint_dir;
 	u64 trace_from_sync = 0;               // trace every instruction of both CPUs from this full sync on
 	std::string trace_dir;
-	u64 trace_max_lines = 4000000;              // debugging aid: report every event from this frame on             // debugging aid: strict events but natural interrupts             // print every rendezvous to the console
+	u64 trace_max_lines = 4000000;
+	std::string profile;                   // profile mode: write per-function statistics (reference) here              // debugging aid: report every event from this frame on             // debugging aid: strict events but natural interrupts             // print every rendezvous to the console
 	std::vector<range> extra_ignore;
 };
 

@@ -129,6 +129,7 @@ private:
 	bool m_strict = false;
 	int m_arm_func = -1;
 	int m_vint_func = -1;
+	int m_hint_func = -1;
 	std::vector<bool> m_nosync;     // functions that never produce events (contract "nosync")
 	sysctx m_ctx[2];
 
@@ -148,6 +149,23 @@ private:
 	u64 m_last_idle_sync = ~u64(0) - 1;
 	u32 m_last_idle_pc = 0;
 	u32 m_one_sided = 0;
+
+	// at_entry scenario pokes
+	struct entry_poke { int func; u32 nth; poke_t p; };
+	std::vector<entry_poke> m_entry_pokes;
+	std::vector<bool> m_entry_sync;
+	std::vector<u32> m_entry_count;
+
+	// profile mode (reference only): per-function statistics, coverage and RAM access attribution
+	struct prof_func { u64 entries = 0, cycles = 0; u32 cycles_max = 0; u16 regs_changed = 0; std::unordered_map<int, u64> callers; std::unique_ptr<u8[]> ram; };
+	struct prof_frame { u32 regs[15]; u64 cyc; };
+	bool m_profiling = false;
+	std::vector<prof_func> m_prof;
+	std::vector<prof_frame> m_prof_stack;
+	std::vector<u32> m_prof_cov;
+	int m_prof_irq_depth = 0;
+	void prof_ram(offs_t offset, u16 mem_mask, bool write);
+	void write_profile();
 
 	bool m_cstack_violation = false;
 	u32 m_cstack_violation_addr = 0, m_cstack_violation_pc = 0;
@@ -308,6 +326,36 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 				return bad("expected: end <frame>");
 			m_end_frame = strtoul(tok[1].c_str(), nullptr, 0);
 		}
+		else if (tok[0] == "at_entry")
+		{
+			// at_entry <Function> [nth] poke.<b|w|l> <symbol|addr> <value>
+			if (tok.size() < 5)
+				return bad("expected: at_entry <Function> [nth] poke.<b|w|l> <symbol|addr> <value>");
+			size_t i = 2;
+			u32 nth = 1;
+			if (isdigit(u8(tok[2][0])))
+				nth = strtoul(tok[i++].c_str(), nullptr, 0);
+			if (tok.size() < i + 3 || tok[i].rfind("poke.", 0) != 0)
+				return bad("expected: at_entry <Function> [nth] poke.<b|w|l> <symbol|addr> <value>");
+			int func = -1;
+			for (int f = 0; f < int(m_db.functions.size()); f++)
+				if (m_db.functions[f].name == tok[1])
+					func = f;
+			if (func < 0)
+				return bad("unknown function '" + tok[1] + "'");
+			entry_poke ep;
+			ep.func = func;
+			ep.nth = nth;
+			ep.p.frame = 0;
+			ep.p.size = tok[i] == "poke.b" ? 1 : tok[i] == "poke.w" ? 2 : 4;
+			if (!m_db.resolve(tok[i + 1], ep.p.addr))
+				return bad("unknown symbol '" + tok[i + 1] + "'");
+			if (!m_db.resolve(tok[i + 2], ep.p.value))
+				return bad("cannot evaluate value '" + tok[i + 2] + "'");
+			ep.p.addr &= 0xffffff;
+			ep.p.text = line;
+			m_entry_pokes.push_back(ep);
+		}
 		else if (tok[0] == "expect_reached")
 		{
 			for (size_t i = 1; i < tok.size(); i++)
@@ -396,6 +444,8 @@ void s2verify_state::install_taps(sysctx &c)
 				c.dirty[blk >> 6] |= u64(1) << (blk & 63);
 				if (m_tracing && m_trace[idx])
 					fprintf(m_trace[idx], "W %06X %04X %04X %06X\n", (offset & 0xffff) | 0xff0000, data, mem_mask, unsigned(u32(c.sys->maincpu().state_int(STATE_GENPCBASE)) & 0xffffff));
+				if (idx == 0 && m_profiling)
+					prof_ram(offset, mem_mask, true);
 				if (idx == 0 && m_db.cstack_end && !m_cstack_violation && m_frames_seen)
 				{
 					u32 const a24 = (offset & 0xffff) | 0xff0000;
@@ -408,6 +458,9 @@ void s2verify_state::install_taps(sysctx &c)
 					}
 				}
 			}));
+	if (idx == 0 && m_profiling)
+		c.taps.push_back(space.install_read_tap(0xe00000, 0xffffff, "s2v_prof_read",
+				[this] (offs_t offset, u16 &data, u16 mem_mask) { prof_ram(offset, mem_mask, false); }));
 	c.taps.push_back(space.install_write_tap(0xc00000, 0xc0001f, "s2v_vdp",
 			[this, &c, idx] (offs_t offset, u16 &data, u16 mem_mask) {
 				c.vdp_dirty = true;
@@ -437,6 +490,16 @@ void s2verify_state::machine_start()
 	if (!m_cfg.scenario.empty() && !load_scenario(m_cfg.scenario, err))
 		fatal_config(err);
 	m_strict = m_cfg.mode == "strict";
+	m_entry_sync.assign(m_db.functions.size(), false);
+	m_entry_count.assign(m_db.functions.size(), 0);
+	for (auto &ep : m_entry_pokes)
+		m_entry_sync[ep.func] = true;
+	m_profiling = !m_cfg.profile.empty();
+	if (m_profiling)
+	{
+		m_prof.resize(m_db.functions.size() + 1); // last slot: code outside any known function
+		m_prof_cov.assign(0x400000 / 2 / 32, 0);
+	}
 
 	// ROMs
 	std::string sha;
@@ -462,6 +525,7 @@ void s2verify_state::machine_start()
 	if (m_arm_func < 0)
 		fatal_config("arm_at function '" + m_cfg.arm_at + "' is not in the function table");
 	m_vint_func = find_func("V_Int");
+	m_hint_func = find_func("H_Int");
 	if (m_vint_func < 0)
 		fatal_config("V_Int is not in the function table");
 	for (auto &n : m_expect_reached)
@@ -482,6 +546,8 @@ void s2verify_state::machine_start()
 		sysctx &c = m_ctx[i];
 		build_maps(c, c.is_hyb);
 		c.func_entries.assign(m_db.functions.size(), 0);
+		if (m_profiling && i == 0)
+			std::fill(c.bitmap.begin(), c.bitmap.end(), ~0U);
 		install_taps(c);
 		c.sys->maincpu().set_boundary_hook(
 				[this, i] (offs_t pc, u16 prev) { return on_boundary(i, pc, prev); },
@@ -575,6 +641,21 @@ bool s2verify_state::unwind(sysctx &c, u32 sp, u32 pc, bool abnormal)
 	{
 		frame_t fr = c.stack.back();
 		c.stack.pop_back();
+		if (m_profiling && &c == &m_ctx[0] && !m_prof_stack.empty())
+		{
+			prof_frame const pf = m_prof_stack.back();
+			m_prof_stack.pop_back();
+			auto &cpu = c.sys->maincpu();
+			auto &st = m_prof[fr.func];
+			u64 const cyc = cpu.total_cycles() - pf.cyc;
+			st.cycles += cyc;
+			st.cycles_max = std::max<u32>(st.cycles_max, u32(std::min<u64>(cyc, 0xffffffff)));
+			for (int r = 0; r < 15; r++)
+				if (u32(cpu.state_int(M68K_D0 + r)) != pf.regs[r])
+					st.regs_changed |= 1 << r;
+			if ((fr.func == m_vint_func || fr.func == m_hint_func) && m_prof_irq_depth > 0)
+				m_prof_irq_depth--;
+		}
 		bool const was_in_span = c.span_depth > 0;
 		if (fr.replaced)
 			c.span_depth--;
@@ -607,9 +688,29 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 		return false;
 	bool const replaced = m_db.functions[fi].replaced;
 	bool const was_in_span = c.span_depth > 0;
+	if (m_profiling && &c == &m_ctx[0])
+	{
+		auto &cpu = c.sys->maincpu();
+		bool const is_irq = fi == m_vint_func || fi == m_hint_func;
+		int const caller = is_irq ? -2 : c.stack.empty() ? -1 : c.stack.back().func;
+		auto &st = m_prof[fi];
+		st.entries++;
+		st.callers[caller]++;
+		prof_frame pf;
+		for (int r = 0; r < 15; r++)
+			pf.regs[r] = u32(cpu.state_int(M68K_D0 + r));
+		pf.cyc = cpu.total_cycles();
+		m_prof_stack.push_back(pf);
+		if (is_irq)
+			m_prof_irq_depth++;
+	}
 	c.stack.push_back({ fi, sp, replaced });
 	if (c.stack.size() > 4096)
+	{
 		c.stack.erase(c.stack.begin(), c.stack.begin() + 1024); // runaway protection
+		if (&c == &m_ctx[0] && m_prof_stack.size() >= 1024)
+			m_prof_stack.erase(m_prof_stack.begin(), m_prof_stack.begin() + 1024);
+	}
 	if (replaced)
 		c.span_depth++;
 	c.entries++;
@@ -630,7 +731,7 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 	update_gate(c);
 	if (m_nosync[fi])
 		return false;
-	if (m_strict || was_in_span || c.span_depth > 0 || fi == m_vint_func || (m_cfg.debug_probe_from && m_frame >= m_cfg.debug_probe_from))
+	if (m_strict || was_in_span || c.span_depth > 0 || fi == m_vint_func || m_entry_sync[fi] || (m_cfg.debug_probe_from && m_frame >= m_cfg.debug_probe_from))
 	{
 		queue_event(c, EV_ENTRY, fi, pc, sp);
 		return true;
@@ -645,6 +746,8 @@ bool s2verify_state::on_boundary(int idx, offs_t pc, u16 prev_op)
 	sysctx &c = m_ctx[idx];
 	if (m_tracing)
 		trace_insn(idx, pc);
+	if (m_profiling && idx == 0)
+		m_prof_cov[pc >> 6] |= 1U << ((pc >> 1) & 31);
 	u8 const f = c.flags[pc >> 1];
 	auto &cpu = c.sys->maincpu();
 	u32 const sp = u32(cpu.state_int(M68K_SP));
@@ -881,6 +984,19 @@ void s2verify_state::full_sync(const event &last)
 		if (m_finished || m_halted)
 			return;
 	}
+	if (last.kind == EV_ENTRY && last.func >= 0 && m_entry_sync[last.func])
+	{
+		u32 const n = ++m_entry_count[last.func];
+		for (auto &ep : m_entry_pokes)
+			if (ep.func == last.func && ep.nth == n)
+				for (auto &c : m_ctx)
+				{
+					address_space &space = c.sys->maincpu().space(AS_PROGRAM);
+					if (ep.p.size == 1) space.write_byte(ep.p.addr, ep.p.value);
+					else if (ep.p.size == 2) space.write_word(ep.p.addr, ep.p.value);
+					else space.write_dword(ep.p.addr, ep.p.value);
+				}
+	}
 
 	auto &rc = r.sys->maincpu(), &hc = h.sys->maincpu();
 	if (rc.irq_gate_closed() || hc.irq_gate_closed())
@@ -1024,13 +1140,13 @@ TIMER_CALLBACK_MEMBER(s2verify_state::watchdog)
 	bool const one_sided = m_ctx[0].stopped != m_ctx[1].stopped;
 	if (one_sided && m_full_syncs == m_last_full_sync_count)
 	{
-		if (++m_one_sided > 10 * 1)
+		if (++m_one_sided > m_cfg.hang_frames)
 		{
 			sysctx &run = m_ctx[0].stopped ? m_ctx[1] : m_ctx[0];
 			sysctx &wait = m_ctx[0].stopped ? m_ctx[0] : m_ctx[1];
-			mismatch("HANG", util::string_format("%s has been waiting at %s for 10 frames while %s runs without reaching the "
+			mismatch("HANG", util::string_format("%s has been waiting at %s for %u frames while %s runs without reaching the "
 					"matching event; %s PC is %s", wait.name, wait.queue.empty() ? "?" : event_text(wait.queue.front()),
-					run.name, run.name, m_db.describe_rom(u32(run.sys->maincpu().state_int(STATE_GENPCBASE)), run.is_hyb)), {}, 0);
+					m_cfg.hang_frames, run.name, run.name, m_db.describe_rom(u32(run.sys->maincpu().state_int(STATE_GENPCBASE)), run.is_hyb)), {}, 0);
 		}
 	}
 	else
@@ -1065,6 +1181,8 @@ void s2verify_state::on_frame()
 		if (pads[p] != m_cur_pad[p] && m_record.is_open())
 			m_record << "at " << m_frame << " pad" << (p + 1) << " " << buttons_text(pads[p]) << "\n";
 		m_cur_pad[p] = pads[p];
+		if (getenv("S2V_DEBUG_PAD") && pads[p])
+			fprintf(stderr, "frame %u set_pad %d %02x\n", m_frame, p, pads[p]);
 		m_ref->set_pad(p, pads[p]);
 		m_hyb->set_pad(p, pads[p]);
 	}
@@ -1322,6 +1440,7 @@ void s2verify_state::finish(const std::string &status)
 		return;
 	m_finished = true;
 	m_status = status;
+	write_profile();
 	m_out_status = status == "pass" ? 2 : 1;
 	halt_both();
 	stop_trace();
@@ -1429,7 +1548,15 @@ void s2verify_state::write_report()
 			if (m_ctx[0].coverage.count(a))
 				hit++;
 		o << (first ? "\n  " : ",\n  ") << q(f.name) << ": {\"entries\": " << m_ctx[0].func_entries[fi]
-				<< ", \"ref_body_addresses_hit\": " << hit << ", \"body_bytes\": " << (f.end - f.start) << "}";
+				<< ", \"ref_body_addresses_hit\": " << hit << ", \"body_bytes\": " << (f.end - f.start) << ", \"hit\": [";
+		bool fh = true;
+		for (u32 a = f.start; a < f.end; a += 2)
+			if (m_ctx[0].coverage.count(a))
+			{
+				o << (fh ? "" : ", ") << a;
+				fh = false;
+			}
+		o << "]}";
 		first = false;
 	}
 	o << "\n }\n}\n";
@@ -1441,6 +1568,7 @@ void s2verify_state::print_summary()
 {
 	if (!m_enabled)
 		return;
+	write_profile();
 	if (m_status == "running")
 	{
 		m_status = "incomplete";
@@ -1650,6 +1778,84 @@ void s2verify_state::trace_insn(int idx, offs_t pc)
 	for (int r = 0; r < 16; r++)
 		fprintf(f, " %08X", u32(cpu.state_int(M68K_D0 + r)));
 	fprintf(f, " %04X\n", u32(cpu.state_int(M68K_SR)));
+}
+
+
+//-------------------------------------------------
+//  profile mode
+//-------------------------------------------------
+
+void s2verify_state::prof_ram(offs_t offset, u16 mem_mask, bool write)
+{
+	auto &c = m_ctx[0];
+	int const f = c.stack.empty() ? int(m_db.functions.size()) : c.stack.back().func;
+	auto &st = m_prof[f];
+	if (!st.ram)
+	{
+		st.ram = std::make_unique<u8[]>(0x10000);
+		memset(st.ram.get(), 0, 0x10000);
+	}
+	u8 const bit = (write ? 2 : 1) << (m_prof_irq_depth ? 2 : 0);
+	u32 const a = offset & 0xfffe;
+	if (mem_mask & 0xff00)
+		st.ram[a] |= bit;
+	if (mem_mask & 0x00ff)
+		st.ram[a + 1] |= bit;
+}
+
+void s2verify_state::write_profile()
+{
+	if (!m_profiling)
+		return;
+	std::ofstream o(m_cfg.profile);
+	auto name = [this] (int f) -> std::string {
+		if (f == -1) return "(top)";
+		if (f == -2) return "(interrupt)";
+		if (f >= int(m_db.functions.size())) return "(none)";
+		return m_db.functions[f].name;
+	};
+	o << "{\n \"frames\": " << m_frame << ",\n \"functions\": {";
+	bool first = true;
+	for (int f = 0; f <= int(m_db.functions.size()); f++)
+	{
+		auto &st = m_prof[f];
+		if (!st.entries && !st.ram)
+			continue;
+		o << (first ? "\n  " : ",\n  ") << "\"" << name(f) << "\": {\"entries\": " << st.entries << ", \"cycles\": " << st.cycles
+				<< ", \"cycles_max\": " << st.cycles_max << ", \"regs_changed\": " << st.regs_changed << ", \"callers\": {";
+		bool fc = true;
+		for (auto &kv : st.callers)
+		{
+			o << (fc ? "" : ", ") << "\"" << name(kv.first) << "\": " << kv.second;
+			fc = false;
+		}
+		o << "}, \"ram\": [";
+		if (st.ram)
+		{
+			bool fr = true;
+			for (u32 a = 0; a < 0x10000; )
+			{
+				u8 const fl = st.ram[a];
+				u32 b = a + 1;
+				while (b < 0x10000 && st.ram[b] == fl)
+					b++;
+				if (fl)
+				{
+					o << (fr ? "" : ", ") << "[" << (0xff0000 | a) << ", " << (b - a) << ", " << unsigned(fl) << "]";
+					fr = false;
+				}
+				a = b;
+			}
+		}
+		o << "]}";
+		first = false;
+	}
+	o << "\n },\n \"coverage\": \"";
+	// executed instruction addresses, one bit per word, $000000-$0FFFFF, hex
+	for (u32 w = 0; w < 0x100000 / 2 / 32; w++)
+		o << util::string_format("%08x", m_prof_cov[w]);
+	o << "\"\n}\n";
+	m_profiling = false; // write once
 }
 
 void s2verify_state::debug_command(const std::vector<std::string_view> &params)

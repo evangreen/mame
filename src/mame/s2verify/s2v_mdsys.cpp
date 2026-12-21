@@ -195,6 +195,8 @@ u8 s2v_mdsys_device::pad_in()
 	if (N > 1)
 		return 0x7f;
 	u8 const pad = ~m_pad[N]; // active low
+	if (getenv("S2V_DEBUG_PAD") && m_pad[N])
+		fprintf(stderr, "%s pad_in%u pad=%02x th=%d\n", tag(), N, m_pad[N], m_ioport_th[N]);
 	if (m_ioport_th[N])
 		return BIT(pad, 0, 6);
 	else
