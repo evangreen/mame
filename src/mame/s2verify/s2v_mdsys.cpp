@@ -99,7 +99,31 @@ u16 s2v_mdsys_device::check_z80_bus(offs_t offset, u16 mem_mask)
 	return busy ? (next | 0x0100) : (next & 0xfeff);
 }
 
+void s2v_mdsys_device::apply_pending_io()
+{
+	if (!m_pending_io_valid)
+		return;
+	m_pending_io_valid = false;
+	if (m_pending_io_reg == 0)
+		do_req_z80_bus(m_pending_io_data, m_pending_io_mask);
+	else
+		do_req_z80_reset(m_pending_io_data, m_pending_io_mask);
+}
+
 void s2v_mdsys_device::req_z80_bus(offs_t offset, u16 data, u16 mem_mask)
+{
+	if (m_io_defer && !machine().side_effects_disabled() && m_io_defer(*this, 0, data, mem_mask))
+	{
+		m_pending_io_valid = true;
+		m_pending_io_reg = 0;
+		m_pending_io_data = data;
+		m_pending_io_mask = mem_mask;
+		return;
+	}
+	do_req_z80_bus(data, mem_mask);
+}
+
+void s2v_mdsys_device::do_req_z80_bus(u16 data, u16 mem_mask)
 {
 	bool req;
 	if (!ACCESSING_BITS_0_7)
@@ -114,6 +138,19 @@ void s2v_mdsys_device::req_z80_bus(offs_t offset, u16 data, u16 mem_mask)
 }
 
 void s2v_mdsys_device::req_z80_reset(offs_t offset, u16 data, u16 mem_mask)
+{
+	if (m_io_defer && !machine().side_effects_disabled() && m_io_defer(*this, 1, data, mem_mask))
+	{
+		m_pending_io_valid = true;
+		m_pending_io_reg = 1;
+		m_pending_io_data = data;
+		m_pending_io_mask = mem_mask;
+		return;
+	}
+	do_req_z80_reset(data, mem_mask);
+}
+
+void s2v_mdsys_device::do_req_z80_reset(u16 data, u16 mem_mask)
 {
 	bool release;
 	if (!ACCESSING_BITS_0_7)
@@ -377,6 +414,10 @@ void s2v_mdsys_device::device_start()
 	save_item(NAME(m_pad));
 	save_item(NAME(m_ioport_th));
 	save_item(NAME(m_open_bus));
+	save_item(NAME(m_pending_io_valid));
+	save_item(NAME(m_pending_io_reg));
+	save_item(NAME(m_pending_io_data));
+	save_item(NAME(m_pending_io_mask));
 }
 
 void s2v_mdsys_device::device_reset()

@@ -25,6 +25,7 @@ struct function_info
 	u32 end = 0;
 	u8 kind = FK_SUB;
 	bool replaced = false;      // replaced in the hybrid ROM (from hyb.s2v.json)
+	bool body_reentry_ok = false; // replacement deliberately jumps back into the original body (wrappers)
 	u32 impl_addr = 0;
 	std::string impl_name;
 };
@@ -59,7 +60,7 @@ struct run_config
 	std::string base_dir;
 	std::string ref_rom, hyb_rom, syms, hyb, contracts, scenario, report, record;
 	std::string mode = "focused";          // focused | strict
-	std::string arm_at = "V_Int";
+	std::string arm_at = "EntryPoint";
 	std::string on_mismatch = "exit";      // exit | break | log
 	u32 stop_after_mismatches = 1;
 	u32 max_frames = 0;                    // 0 = unlimited (scenario 'end' also stops)

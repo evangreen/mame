@@ -58,6 +58,13 @@ public:
 	bool z80_is_reset() const { return m_z80_is_reset; }
 	u32 z80_bank() const { return m_z80_bank_addr; }
 
+	// Writes to the Z80 bus request (reg 0) / reset (reg 1) registers are offered to this callback
+	// first; if it returns true the write is held until apply_pending_io().
+	using io_defer_func = std::function<bool (s2v_mdsys_device &, int reg, u16 data, u16 mem_mask)>;
+	void set_io_defer_callback(io_defer_func cb) { m_io_defer = std::move(cb); }
+	bool has_pending_io() const { return m_pending_io_valid; }
+	void apply_pending_io();
+
 	// Called whenever a VDP interrupt line to the 68k changes.
 	void set_irq_changed_callback(std::function<void (s2v_mdsys_device &)> cb) { m_irq_changed = std::move(cb); }
 
@@ -86,6 +93,12 @@ private:
 	u8 m_ioport_th[3];
 	u32 m_open_bus;
 	std::function<void (s2v_mdsys_device &)> m_irq_changed;
+	io_defer_func m_io_defer;
+	bool m_pending_io_valid = false;
+	int m_pending_io_reg = 0;
+	u16 m_pending_io_data = 0, m_pending_io_mask = 0;
+	void do_req_z80_bus(u16 data, u16 mem_mask);
+	void do_req_z80_reset(u16 data, u16 mem_mask);
 
 	void m68k_map(address_map &map) ATTR_COLD;
 	void cpu_space_map(address_map &map) ATTR_COLD;

@@ -34,9 +34,9 @@ namespace {
 using namespace s2v;
 
 enum : u8 { F_START = 1, F_IDLE = 2, F_BODY = 4, F_COVER = 8 };
-enum : u8 { EV_ENTRY = 0, EV_EXIT, EV_IDLE };
+enum : u8 { EV_ENTRY = 0, EV_EXIT, EV_IDLE, EV_IO };
 
-const char *const ev_names[] = { "ENTRY", "EXIT", "IDLE" };
+const char *const ev_names[] = { "ENTRY", "EXIT", "IDLE", "IOSYNC" };
 
 struct event
 {
@@ -183,6 +183,7 @@ private:
 	void take_irq_both(const event *last);
 	void on_frame();
 	void irq_changed(s2v_mdsys_device &sys);
+	bool io_defer(int idx, int reg, u16 data, u16 mem_mask);
 
 	bool compare_state(const event &last, std::vector<diff_entry> &diffs, u32 &total);
 	void compare_z80(std::vector<diff_entry> &diffs, u32 &total);
@@ -349,8 +350,8 @@ void s2verify_state::build_maps(sysctx &c, bool hyb)
 	for (auto &f : m_db.functions)
 	{
 		set(f.start, F_START);
-		if (f.replaced)
-			for (u32 a = f.start + (hyb ? 6 : 2); a < f.end; a += 2)
+		if (f.replaced && !(hyb && f.body_reentry_ok))
+			for (u32 a = f.start + (hyb ? 6 : 0); a < f.end; a += 2)
 				set(a, hyb ? F_BODY : F_COVER);
 	}
 	for (u32 a : hyb ? m_db.idle_hyb : m_db.idle_ref)
@@ -440,6 +441,7 @@ void s2verify_state::machine_start()
 				[this, i] (offs_t pc, u16 prev) { return on_boundary(i, pc, prev); },
 				c.bitmap.data(), true);
 		c.sys->set_irq_changed_callback([this] (s2v_mdsys_device &s) { irq_changed(s); });
+		c.sys->set_io_defer_callback([this, i] (s2v_mdsys_device &, int reg, u16 data, u16 mask) { return io_defer(i, reg, data, mask); });
 	}
 
 	m_sync_timer = timer_alloc(FUNC(s2verify_state::process), this);
@@ -663,6 +665,8 @@ void s2verify_state::halt_both()
 
 std::string s2verify_state::event_text(const event &e) const
 {
+	if (e.kind == EV_IO)
+		return util::string_format("IOSYNC write %s = %04X (in %s)", e.pc ? "Z80 reset ($A11200)" : "Z80 bus request ($A11100)", e.sp, func_name(e.func));
 	std::string s = util::string_format("%s %s", ev_names[e.kind], func_name(e.func));
 	if (e.abnormal)
 		s += " (unwound)";
@@ -709,7 +713,7 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 	while (!r.queue.empty() && !h.queue.empty())
 	{
 		event a = r.queue.front(), b = h.queue.front();
-		if (a.kind != b.kind || a.func != b.func)
+		if (a.kind != b.kind || (a.kind != EV_IO && a.func != b.func) || (a.kind == EV_IO && (a.pc != b.pc || a.sp != b.sp)))
 		{
 			mismatch("SEQUENCE", util::string_format("event streams diverged: ref produced %s, hyb produced %s",
 					event_text(a), event_text(b)), {}, 0);
@@ -738,6 +742,19 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 	}
 	if (!matched)
 	{
+		resume(r);
+		resume(h);
+		return;
+	}
+	if (last.kind == EV_IO)
+	{
+		// Both systems made the same Z80 bus/reset write; apply both at this same instant so the
+		// two Z80s stop or start on the same cycle.  No state comparison here: the CPUs are in the
+		// middle of an instruction, inside code that may legitimately differ.
+		m_ref->apply_pending_io();
+		m_hyb->apply_pending_io();
+		if (m_cfg.trace_events)
+			osd_printf_info("s2v: iosync frame %u %s @%s\n", m_frame, event_text(last), machine().time().as_string(9));
 		resume(r);
 		resume(h);
 		return;
@@ -849,6 +866,18 @@ void s2verify_state::handle_parked()
 		return;
 	}
 	mismatch("IRQ", util::string_format("while idle, interrupt became pending in one system only: ref level %d, hyb level %d", lr, lh), {}, 0);
+}
+
+bool s2verify_state::io_defer(int idx, int reg, u16 data, u16 mem_mask)
+{
+	sysctx &c = m_ctx[idx];
+	auto &cpu = c.sys->maincpu();
+	if (!m_enabled || m_halted || m_finished || !c.armed || !cpu.irq_gate_closed())
+		return false;
+	// Inside a replaced span (or in strict mode): hold the write and rendezvous on it.
+	queue_event(c, EV_IO, c.stack.empty() ? -1 : c.stack.back().func, reg, data & (mem_mask == 0x00ff ? 0x00ff : 0xff00));
+	stop(c);
+	return true;
 }
 
 void s2verify_state::irq_changed(s2v_mdsys_device &)
@@ -1255,22 +1284,18 @@ void s2verify_state::write_report()
 	o << " \"soft_warnings\": " << strlist(m_soft_warnings) << ",\n";
 	o << " \"coverage\": {";
 	bool first = true;
-	for (auto &f : m_db.functions)
+	for (int fi = 0; fi < int(m_db.functions.size()); fi++)
 	{
+		auto &f = m_db.functions[fi];
 		if (!f.replaced)
 			continue;
-		u32 total = 0, hit = 0;
-		for (u32 a = f.start + 2; a < f.end; a += 2)
-		{
-			// count instruction starts seen; approximate total as distinct addresses seen plus never-seen words
-			auto it = m_ctx[0].coverage.find(a);
-			if (it != m_ctx[0].coverage.end())
+		// distinct instruction addresses of the original asm body executed by the reference
+		u32 hit = 0;
+		for (u32 a = f.start; a < f.end; a += 2)
+			if (m_ctx[0].coverage.count(a))
 				hit++;
-			total++;
-		}
-		auto it0 = m_ctx[0].coverage.find(f.start + 2);
-		o << (first ? "\n  " : ",\n  ") << q(f.name) << ": {\"body_instructions_hit\": " << hit << ", \"body_words\": " << total
-				<< ", \"first_body_instruction_count\": " << (it0 != m_ctx[0].coverage.end() ? it0->second : 0) << "}";
+		o << (first ? "\n  " : ",\n  ") << q(f.name) << ": {\"entries\": " << m_ctx[0].func_entries[fi]
+				<< ", \"ref_body_addresses_hit\": " << hit << ", \"body_bytes\": " << (f.end - f.start) << "}";
 		first = false;
 	}
 	o << "\n }\n}\n";

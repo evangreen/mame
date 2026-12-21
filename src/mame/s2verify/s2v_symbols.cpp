@@ -301,6 +301,7 @@ bool database::load_hyb(const std::string &path, std::string &err)
 			f.replaced = true;
 			f.impl_addr = num(r["impl_addr"]);
 			f.impl_name = str(r, "impl");
+			f.body_reentry_ok = r.HasMember("body_reentry_ok") && r["body_reentry_ok"].IsBool() && r["body_reentry_ok"].GetBool();
 		}
 	if (d.HasMember("new_code_region") && d["new_code_region"].IsArray() && d["new_code_region"].Size() == 2)
 	{
@@ -387,13 +388,22 @@ std::string database::describe_ram(u32 addr) const
 	if (object_ram_end > object_ram_base && addr >= object_ram_base && addr < object_ram_end)
 	{
 		u32 slot = (addr - object_ram_base) / object_size, off = (addr - object_ram_base) % object_size;
+		// exact field name, else the nearest field below it (e.g. y_pos+1)
 		std::string field;
+		u32 best = ~0U;
 		for (auto &f : sst)
+		{
 			if (f.second == off)
 			{
 				field = f.first;
 				break;
 			}
+			if (f.second < off && (best == ~0U || f.second > best) && off - f.second < 4)
+			{
+				best = f.second;
+				field = util::string_format("%s+%u", f.first, off - f.second);
+			}
+		}
 		// find a named slot (MainCharacter, Sidekick, ...)
 		std::string slotname;
 		for (auto &v : ram)
@@ -487,7 +497,7 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 	cfg.report = p("report");
 	cfg.record = p("record");
 	cfg.mode = str(d, "mode", "focused");
-	cfg.arm_at = str(d, "arm_at", "V_Int");
+	cfg.arm_at = str(d, "arm_at", "EntryPoint");
 	cfg.on_mismatch = str(d, "on_mismatch", "exit");
 	if (d.HasMember("stop_after_mismatches")) cfg.stop_after_mismatches = num(d["stop_after_mismatches"]);
 	if (d.HasMember("max_frames")) cfg.max_frames = num(d["max_frames"]);
