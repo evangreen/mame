@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<!--
+license:BSD-3-Clause
+copyright-holders:Evan Green
+s2verify: the reference and hybrid systems side by side, with the harness status underneath.
+-->
+<mamelayout version="2">
+	<element name="label_ref">
+		<text string="REF: original asm"><color red="0.85" green="0.85" blue="0.85"/></text>
+	</element>
+	<element name="label_hyb">
+		<text string="HYB: hybrid"><color red="0.85" green="0.85" blue="0.85"/></text>
+	</element>
+	<element name="label_frame">
+		<text string="frame" align="2"><color red="0.6" green="0.6" blue="0.6"/></text>
+	</element>
+	<element name="label_sync">
+		<text string="syncs" align="2"><color red="0.6" green="0.6" blue="0.6"/></text>
+	</element>
+	<element name="counter" defstate="0">
+		<simplecounter maxstate="99999999" digits="8" align="1"><color red="1.0" green="1.0" blue="1.0"/></simplecounter>
+	</element>
+	<element name="status" defstate="0">
+		<text string="IN SYNC" state="0"><color red="0.3" green="1.0" blue="0.3"/></text>
+		<text string="MISMATCH" state="1"><color red="1.0" green="0.25" blue="0.25"/></text>
+		<text string="PASSED" state="2"><color red="0.4" green="0.8" blue="1.0"/></text>
+		<text string="NOT ARMED" state="3"><color red="0.8" green="0.8" blue="0.3"/></text>
+	</element>
+
+	<view name="Side by side">
+		<element ref="label_ref"><bounds x="0" y="0" width="320" height="16"/></element>
+		<element ref="label_hyb"><bounds x="330" y="0" width="320" height="16"/></element>
+		<screen tag="ref:screen"><bounds x="0" y="18" width="320" height="240"/></screen>
+		<screen tag="hyb:screen"><bounds x="330" y="18" width="320" height="240"/></screen>
+		<element ref="status" name="s2v_status"><bounds x="0" y="262" width="200" height="16"/></element>
+		<element ref="label_frame"><bounds x="250" y="262" width="60" height="16"/></element>
+		<element ref="counter" name="s2v_frame"><bounds x="315" y="262" width="110" height="16"/></element>
+		<element ref="label_sync"><bounds x="430" y="262" width="60" height="16"/></element>
+		<element ref="counter" name="s2v_syncs"><bounds x="495" y="262" width="110" height="16"/></element>
+	</view>
+	<view name="Reference only">
+		<screen tag="ref:screen"><bounds x="0" y="0" width="320" height="240"/></screen>
+	</view>
+	<view name="Hybrid only">
+		<screen tag="hyb:screen"><bounds x="0" y="0" width="320" height="240"/></screen>
+	</view>
+</mamelayout>

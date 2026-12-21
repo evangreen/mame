@@ -25,6 +25,7 @@ struct function_info
 	u32 end = 0;
 	u8 kind = FK_SUB;
 	bool replaced = false;      // replaced in the hybrid ROM (from hyb.s2v.json)
+	u32 patch_len = 6;          // bytes of the original entry overwritten by the hybrid's patch
 	bool body_reentry_ok = false; // replacement deliberately jumps back into the original body (wrappers)
 	u32 impl_addr = 0;
 	std::string impl_name;
@@ -68,7 +69,15 @@ struct run_config
 	u32 starvation_frames = 3;
 	bool starvation_is_error = false;
 	bool compare_z80 = false;              // Z80 RAM differences are hard errors (soft otherwise)
-	bool trace_events = false;             // print every rendezvous to the console
+	bool trace_events = false;
+	bool debug_nogate = false;
+	u32 debug_probe_from = 0;
+	u32 checkpoint_every_frames = 0;       // save a checkpoint (MAME save state + harness state) every N frames
+	u32 checkpoint_keep = 4;
+	std::string checkpoint_dir;
+	u64 trace_from_sync = 0;               // trace every instruction of both CPUs from this full sync on
+	std::string trace_dir;
+	u64 trace_max_lines = 4000000;              // debugging aid: report every event from this frame on             // debugging aid: strict events but natural interrupts             // print every rendezvous to the console
 	std::vector<range> extra_ignore;
 };
 

@@ -301,6 +301,7 @@ bool database::load_hyb(const std::string &path, std::string &err)
 			f.replaced = true;
 			f.impl_addr = num(r["impl_addr"]);
 			f.impl_name = str(r, "impl");
+			f.patch_len = r.HasMember("patch_len") ? num(r["patch_len"]) : 6;
 			f.body_reentry_ok = r.HasMember("body_reentry_ok") && r["body_reentry_ok"].IsBool() && r["body_reentry_ok"].GetBool();
 		}
 	if (d.HasMember("new_code_region") && d["new_code_region"].IsArray() && d["new_code_region"].Size() == 2)
@@ -415,6 +416,9 @@ std::string database::describe_ram(u32 addr) const
 		return util::string_format("Object slot %u%s+$%02X%s", slot, slotname.empty() ? "" : (" (" + slotname + ")").c_str(), off,
 				field.empty() ? "" : (" (" + field + ")").c_str());
 	}
+	for (auto &g : compare_ignore)
+		if (g.rule == "stack" && addr >= g.start && addr < g.end)
+			return util::string_format("stack $%06X (System_Stack-$%X)", addr, g.end - addr);
 	// smallest variable containing addr
 	const ram_var *best = nullptr;
 	for (auto &v : ram)
@@ -505,6 +509,14 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 	if (d.HasMember("starvation_frames")) cfg.starvation_frames = num(d["starvation_frames"]);
 	if (d.HasMember("starvation_is_error") && d["starvation_is_error"].IsBool()) cfg.starvation_is_error = d["starvation_is_error"].GetBool();
 	if (d.HasMember("compare_z80") && d["compare_z80"].IsBool()) cfg.compare_z80 = d["compare_z80"].GetBool();
+	if (d.HasMember("checkpoint_every_frames")) cfg.checkpoint_every_frames = num(d["checkpoint_every_frames"]);
+	if (d.HasMember("checkpoint_keep")) cfg.checkpoint_keep = num(d["checkpoint_keep"]);
+	cfg.checkpoint_dir = str(d, "checkpoint_dir").empty() ? "" : join_path(cfg.base_dir, str(d, "checkpoint_dir"));
+	if (d.HasMember("trace_from_sync")) cfg.trace_from_sync = num(d["trace_from_sync"]);
+	cfg.trace_dir = str(d, "trace_dir").empty() ? "" : join_path(cfg.base_dir, str(d, "trace_dir"));
+	if (d.HasMember("trace_max_lines")) cfg.trace_max_lines = num(d["trace_max_lines"]);
+	if (d.HasMember("debug_probe_from")) cfg.debug_probe_from = num(d["debug_probe_from"]);
+	if (d.HasMember("debug_nogate") && d["debug_nogate"].IsBool()) cfg.debug_nogate = d["debug_nogate"].GetBool();
 	if (d.HasMember("trace_events") && d["trace_events"].IsBool()) cfg.trace_events = d["trace_events"].GetBool();
 	if (d.HasMember("ignore"))
 		for (auto &r : d["ignore"].GetArray())

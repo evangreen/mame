@@ -123,8 +123,17 @@ void s2v_mdsys_device::req_z80_bus(offs_t offset, u16 data, u16 mem_mask)
 	do_req_z80_bus(data, mem_mask);
 }
 
+static FILE *s2v_z80trace()
+{
+	static FILE *f = getenv("S2V_TRACE_Z80") ? fopen(getenv("S2V_TRACE_Z80"), "w") : nullptr;
+	return f;
+}
+
 void s2v_mdsys_device::do_req_z80_bus(u16 data, u16 mem_mask)
 {
+	if (FILE *f = s2v_z80trace())
+		fprintf(f, "%s busreq_w %04x t=%s z80t=%s z80pc=%04x z80cyc=%llu 68kcyc=%llu\n", tag(), data, machine().time().as_string(12), m_z80snd->local_time().as_string(12),
+				unsigned(m_z80snd->pc()), (unsigned long long)m_z80snd->total_cycles(), (unsigned long long)m_maincpu->total_cycles());
 	bool req;
 	if (!ACCESSING_BITS_0_7)
 		req = data & 0x0100;
@@ -165,6 +174,9 @@ void s2v_mdsys_device::do_req_z80_reset(u16 data, u16 mem_mask)
 
 TIMER_CALLBACK_MEMBER(s2v_mdsys_device::z80_run_state)
 {
+	if (FILE *f = s2v_z80trace())
+		fprintf(f, "%s run_state bus=%d reset=%d t=%s z80t=%s z80pc=%04x z80cyc=%llu\n", tag(), m_z80_has_bus, m_z80_is_reset, machine().time().as_string(12),
+				m_z80snd->local_time().as_string(12), unsigned(m_z80snd->pc()), (unsigned long long)m_z80snd->total_cycles());
 	if (m_z80_is_reset)
 	{
 		m_z80snd->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);

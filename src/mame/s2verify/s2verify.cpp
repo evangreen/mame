@@ -23,6 +23,8 @@
 #include "debugger.h"
 #include "debug/debugcon.h"
 
+#include "s2verify.lh"
+
 #include <algorithm>
 #include <cstdio>
 #include <deque>
@@ -103,6 +105,9 @@ public:
 		, m_ref(*this, "ref")
 		, m_hyb(*this, "hyb")
 		, m_pads(*this, "PAD%u", 1U)
+		, m_out_status(*this, "s2v_status")
+		, m_out_frame(*this, "s2v_frame")
+		, m_out_syncs(*this, "s2v_syncs")
 	{
 	}
 
@@ -116,6 +121,7 @@ private:
 	required_device<s2v_mdsys_device> m_ref;
 	required_device<s2v_mdsys_device> m_hyb;
 	required_ioport_array<2> m_pads;
+	output_finder<> m_out_status, m_out_frame, m_out_syncs;
 
 	run_config m_cfg;
 	database m_db;
@@ -142,6 +148,25 @@ private:
 	u64 m_last_idle_sync = ~u64(0) - 1;
 	u32 m_last_idle_pc = 0;
 	u32 m_one_sided = 0;
+
+	// checkpoints (save states) and harness state serialization
+	std::vector<u8> m_hstate;
+	u32 m_hstate_len = 0;
+	bool m_ckpt_resume = false;
+	struct ckpt_t { u32 frame; u64 sync; std::string file; };
+	std::deque<ckpt_t> m_ckpts;
+	void harness_presave();
+	void harness_postload();
+	void maybe_checkpoint();
+
+	// instruction tracing (used when re-running from a checkpoint to explain a mismatch)
+	bool m_tracing = false;
+	FILE *m_trace[2] = { nullptr, nullptr };
+	u64 m_trace_lines = 0;
+	void start_trace();
+	void stop_trace();
+	void trace_insn(int idx, offs_t pc);
+	void trace_note(int idx, const std::string &text);
 	u64 m_last_full_sync_count = 0;
 	struct { bool valid = false; event ev; u32 frame = 0; u64 sync = 0; attotime time; std::vector<std::string> ref_stack, hyb_stack; } m_last_good;
 
@@ -351,7 +376,7 @@ void s2verify_state::build_maps(sysctx &c, bool hyb)
 	{
 		set(f.start, F_START);
 		if (f.replaced && !(hyb && f.body_reentry_ok))
-			for (u32 a = f.start + (hyb ? 6 : 0); a < f.end; a += 2)
+			for (u32 a = f.start + (hyb ? f.patch_len : 0); a < f.end; a += 2)
 				set(a, hyb ? F_BODY : F_COVER);
 	}
 	for (u32 a : hyb ? m_db.idle_hyb : m_db.idle_ref)
@@ -361,13 +386,20 @@ void s2verify_state::build_maps(sysctx &c, bool hyb)
 void s2verify_state::install_taps(sysctx &c)
 {
 	address_space &space = c.sys->maincpu().space(AS_PROGRAM);
+	int const idx = &c == &m_ctx[0] ? 0 : 1;
 	c.taps.push_back(space.install_write_tap(0xe00000, 0xffffff, "s2v_ram",
-			[&c] (offs_t offset, u16 &data, u16 mem_mask) {
+			[this, &c, idx] (offs_t offset, u16 &data, u16 mem_mask) {
 				u32 blk = (offset & 0xffff) >> 6;
 				c.dirty[blk >> 6] |= u64(1) << (blk & 63);
+				if (m_tracing && m_trace[idx])
+					fprintf(m_trace[idx], "W %06X %04X %04X %06X\n", (offset & 0xffff) | 0xff0000, data, mem_mask, unsigned(u32(c.sys->maincpu().state_int(STATE_GENPCBASE)) & 0xffffff));
 			}));
 	c.taps.push_back(space.install_write_tap(0xc00000, 0xc0001f, "s2v_vdp",
-			[&c] (offs_t, u16 &, u16) { c.vdp_dirty = true; }));
+			[this, &c, idx] (offs_t offset, u16 &data, u16 mem_mask) {
+				c.vdp_dirty = true;
+				if (m_tracing && m_trace[idx])
+					fprintf(m_trace[idx], "V %06X %04X %04X %06X\n", offset, data, mem_mask, unsigned(u32(c.sys->maincpu().state_int(STATE_GENPCBASE)) & 0xffffff));
+			}));
 	c.taps.push_back(space.install_write_tap(0xd00000, 0xd0001f, "s2v_vdp2",
 			[&c] (offs_t, u16 &, u16) { c.vdp_dirty = true; }));
 }
@@ -444,6 +476,14 @@ void s2verify_state::machine_start()
 		c.sys->set_io_defer_callback([this, i] (s2v_mdsys_device &, int reg, u16 data, u16 mask) { return io_defer(i, reg, data, mask); });
 	}
 
+	m_hstate.assign(2 * 1024 * 1024, 0);
+	save_pointer(NAME(m_hstate.data()), m_hstate.size());
+	save_item(NAME(m_hstate_len));
+	machine().save().register_presave(save_prepost_delegate(FUNC(s2verify_state::harness_presave), this));
+	machine().save().register_postload(save_prepost_delegate(FUNC(s2verify_state::harness_postload), this));
+
+	m_out_status = 3;
+
 	m_sync_timer = timer_alloc(FUNC(s2verify_state::process), this);
 	m_watch_timer = timer_alloc(FUNC(s2verify_state::watchdog), this);
 
@@ -502,11 +542,13 @@ void s2verify_state::queue_event(sysctx &c, u8 kind, int func, u32 pc, u32 sp, b
 	e.seq = ++c.seq;
 	e.frame = m_frame;
 	c.queue.push_back(e);
+	if (m_tracing)
+		trace_note(&c == &m_ctx[0] ? 0 : 1, "E " + event_text(e));
 }
 
 void s2verify_state::update_gate(sysctx &c)
 {
-	bool closed = c.armed && (m_strict || c.span_depth > 0);
+	bool closed = c.armed && ((m_strict && !m_cfg.debug_nogate) || c.span_depth > 0);
 	auto &cpu = c.sys->maincpu();
 	if (cpu.irq_gate_closed() != closed)
 		cpu.set_irq_gate(closed);
@@ -522,7 +564,7 @@ bool s2verify_state::unwind(sysctx &c, u32 sp, u32 pc, bool abnormal)
 		bool const was_in_span = c.span_depth > 0;
 		if (fr.replaced)
 			c.span_depth--;
-		if (c.armed && (m_strict || was_in_span) && !m_nosync[fr.func])
+		if (c.armed && (m_strict || was_in_span || (m_cfg.debug_probe_from && m_frame >= m_cfg.debug_probe_from)) && !m_nosync[fr.func])
 		{
 			queue_event(c, EV_EXIT, fr.func, pc, sp, abnormal);
 			any = true;
@@ -574,7 +616,7 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 	update_gate(c);
 	if (m_nosync[fi])
 		return false;
-	if (m_strict || was_in_span || c.span_depth > 0 || fi == m_vint_func)
+	if (m_strict || was_in_span || c.span_depth > 0 || fi == m_vint_func || (m_cfg.debug_probe_from && m_frame >= m_cfg.debug_probe_from))
 	{
 		queue_event(c, EV_ENTRY, fi, pc, sp);
 		return true;
@@ -587,6 +629,8 @@ bool s2verify_state::on_boundary(int idx, offs_t pc, u16 prev_op)
 	if (!m_enabled || m_halted)
 		return false;
 	sysctx &c = m_ctx[idx];
+	if (m_tracing)
+		trace_insn(idx, pc);
 	u8 const f = c.flags[pc >> 1];
 	auto &cpu = c.sys->maincpu();
 	u32 const sp = u32(cpu.state_int(M68K_SP));
@@ -689,6 +733,13 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 	sysctx &r = m_ctx[0], &h = m_ctx[1];
 	if (m_finished)
 		return;
+	if (param == 1)
+	{
+		// continuing after loading a checkpoint that was taken just before resuming at a frame sync
+		resume(r);
+		resume(h);
+		return;
+	}
 	if (h.bypass || r.bypass)
 	{
 		sysctx &b = h.bypass ? h : r;
@@ -767,6 +818,11 @@ void s2verify_state::full_sync(const event &last)
 	sysctx &r = m_ctx[0], &h = m_ctx[1];
 	m_full_syncs++;
 	m_one_sided = 0;
+	if (!m_tracing && m_cfg.trace_from_sync && m_full_syncs >= m_cfg.trace_from_sync)
+		start_trace();
+	if (m_tracing)
+		for (int i = 0; i < 2; i++)
+			trace_note(i, util::string_format("S %u %u %s", unsigned(m_full_syncs), m_frame, event_text(last)));
 	if (m_cfg.trace_events)
 		osd_printf_info("s2v: sync %u frame %u %s @%s\n", unsigned(m_full_syncs), m_frame, event_text(last), machine().time().as_string(9));
 
@@ -779,6 +835,8 @@ void s2verify_state::full_sync(const event &last)
 		return;
 	}
 	m_first_sync = false;
+	m_out_status = 0;
+	m_out_syncs = u32(m_full_syncs);
 	m_last_good.valid = true;
 	m_last_good.ev = last;
 	m_last_good.frame = m_frame;
@@ -826,6 +884,8 @@ void s2verify_state::full_sync(const event &last)
 			return; // stay stopped until an interrupt arrives (irq_changed)
 		}
 	}
+	if (last.kind == EV_ENTRY && last.func == m_vint_func)
+		maybe_checkpoint();
 	resume(r);
 	resume(h);
 }
@@ -837,7 +897,7 @@ void s2verify_state::take_irq_both(const event *last)
 		auto &cpu = c.sys->maincpu();
 		if (last && last->kind == EV_ENTRY)
 		{
-			c.guard_pc = cpu.pc() & 0xffffff;
+			c.guard_pc = u32(cpu.state_int(STATE_GENPCBASE)) & 0xffffff;
 			c.guard_sp = u32(cpu.state_int(M68K_SP));
 		}
 		cpu.take_irq_at_boundary();
@@ -872,9 +932,13 @@ bool s2verify_state::io_defer(int idx, int reg, u16 data, u16 mem_mask)
 {
 	sysctx &c = m_ctx[idx];
 	auto &cpu = c.sys->maincpu();
-	if (!m_enabled || m_halted || m_finished || !c.armed || !cpu.irq_gate_closed())
+	(void)cpu;
+	if (!m_enabled || m_halted || m_finished || !c.armed)
 		return false;
-	// Inside a replaced span (or in strict mode): hold the write and rendezvous on it.
+	// Always (once armed) hold the write and rendezvous on it, so both Z80s stop and start on the same
+	// cycle.  Applying it immediately is not slice-invariant: MAME's Z80 eats whole timeslices while the
+	// bus is requested, and the two systems see different timeslice boundaries, which over a few
+	// hundred frames shifts one Z80 by a cycle.  (Found with REF vs REF in focused mode.)
 	queue_event(c, EV_IO, c.stack.empty() ? -1 : c.stack.back().func, reg, data & (mem_mask == 0x00ff ? 0x00ff : 0xff00));
 	stop(c);
 	return true;
@@ -910,7 +974,7 @@ TIMER_CALLBACK_MEMBER(s2verify_state::watchdog)
 				// Long-running code with no function boundary (e.g. a decompressor) legitimately delays
 				// a gated interrupt; that is symmetric between the two systems, so by default it is only
 				// a warning.  A busy-wait that can never end is caught as a HANG or by the idle watchdog.
-				std::string where = m_db.describe_rom(cpu.pc(), c.is_hyb);
+				std::string where = m_db.describe_rom(u32(cpu.state_int(STATE_GENPCBASE)), c.is_hyb);
 				if (!m_cfg.starvation_is_error)
 				{
 					if (m_soft_warnings.size() < 50)
@@ -920,7 +984,7 @@ TIMER_CALLBACK_MEMBER(s2verify_state::watchdog)
 				}
 				mismatch("IRQ_STARVATION", util::string_format("%s has had an interrupt pending for %u frames with no function boundary "
 						"or idle point to deliver it at; PC is %s. If this is a busy-wait loop, add an idle point "
-						"(meta/idle_points.json, or call s2v_idle from C).", c.name, c.starve, m_db.describe_rom(cpu.pc(), c.is_hyb)), {}, 0);
+						"(meta/idle_points.json, or call s2v_idle from C).", c.name, c.starve, m_db.describe_rom(u32(cpu.state_int(STATE_GENPCBASE)), c.is_hyb)), {}, 0);
 				return;
 			}
 		}
@@ -936,7 +1000,7 @@ TIMER_CALLBACK_MEMBER(s2verify_state::watchdog)
 			sysctx &wait = m_ctx[0].stopped ? m_ctx[0] : m_ctx[1];
 			mismatch("HANG", util::string_format("%s has been waiting at %s for 10 frames while %s runs without reaching the "
 					"matching event; %s PC is %s", wait.name, wait.queue.empty() ? "?" : event_text(wait.queue.front()),
-					run.name, run.name, m_db.describe_rom(run.sys->maincpu().pc(), run.is_hyb)), {}, 0);
+					run.name, run.name, m_db.describe_rom(u32(run.sys->maincpu().state_int(STATE_GENPCBASE)), run.is_hyb)), {}, 0);
 		}
 	}
 	else
@@ -949,6 +1013,7 @@ void s2verify_state::on_frame()
 	// The arm V_Int (first sync) is frame 0.
 	if (m_frames_seen++)
 		m_frame++;
+	m_out_frame = m_frame;
 
 	u8 pads[2] = { m_cur_pad[0], m_cur_pad[1] };
 	if (m_have_scenario)
@@ -1055,7 +1120,7 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 		u32 const srmask = ccr ? 0xff1f : 0xff00;
 		if ((rsr & srmask) != (hsr & srmask))
 			add("REG", ccr ? "sr" : "sr (system byte)", 16, rsr, hsr);
-		u32 const rpc = rc.pc() & 0xffffff, hpc = hc.pc() & 0xffffff;
+		u32 const rpc = u32(rc.state_int(STATE_GENPCBASE)) & 0xffffff, hpc = u32(hc.state_int(STATE_GENPCBASE)) & 0xffffff;
 		bool const hpc_in_c = m_db.new_code_end && hpc >= m_db.new_code_start && hpc < m_db.new_code_end;
 		if (rpc != hpc && !hpc_in_c)
 			add("REG", "pc", 17, rpc, hpc);
@@ -1070,14 +1135,26 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 	}
 	if (m_first_sync)
 		std::fill(std::begin(dirty), std::end(dirty), ~u64(0));
+	// Stack rule.  Outside replaced code both stacks must be identical above SP (live frames); below SP
+	// is dead scratch.  Inside replaced code, the frames above the outermost replaced function's entry
+	// SP (its return address and everything its asm callers saved) must still be identical, while the
+	// replacement's own frames, the dead area and any interrupt frames taken meanwhile are exempt.
+	auto span_floor = [] (const sysctx &c) -> u32 {
+		for (auto &fr : c.stack)
+			if (fr.replaced)
+				return fr.entry_sp & 0xffffff;
+		return 0;
+	};
+	u32 const rfloor = span_floor(r), hfloor = span_floor(h);
+	u32 live_from = 0x1000000; // stack addresses at or above this are compared
+	if (sp_comparable && rsp == hsp)
+		live_from = rsp & 0xffffff;
+	else if (rfloor && rfloor == hfloor)
+		live_from = rfloor;
 	auto ignored = [&] (u32 a24) -> bool {
 		for (auto &g : m_db.compare_ignore)
 			if (a24 >= g.start && a24 < g.end)
-			{
-				if (g.rule == "stack" && sp_comparable && rsp == hsp && a24 >= (rsp & 0xffffff))
-					return false; // live stack, compared when both are outside replaced code
-				return true;
-			}
+				return !(g.rule == "stack" && a24 >= live_from);
 		for (auto &g : m_cfg.extra_ignore)
 			if (a24 >= g.start && a24 < g.end)
 				return true;
@@ -1172,6 +1249,7 @@ void s2verify_state::mismatch(const std::string &kind, const std::string &text, 
 	if (m_finished)
 		return;
 	halt_both();
+	m_out_status = 1;
 	m_mismatch_kind = kind;
 	m_mismatch_text = text;
 	m_diffs = std::move(diffs);
@@ -1194,7 +1272,9 @@ void s2verify_state::finish(const std::string &status)
 		return;
 	m_finished = true;
 	m_status = status;
+	m_out_status = status == "pass" ? 2 : 1;
 	halt_both();
+	stop_trace();
 	write_report();
 	machine().schedule_exit();
 }
@@ -1260,7 +1340,7 @@ void s2verify_state::write_report()
 		{
 			auto &c = m_ctx[i];
 			auto &cpu = c.sys->maincpu();
-			o << "  \"" << c.name << "\": {\"pc\": " << q(util::string_format("0x%06X", cpu.pc() & 0xffffff)) << ", \"pc_sym\": " << q(m_db.describe_rom(cpu.pc(), c.is_hyb))
+			o << "  \"" << c.name << "\": {\"pc\": " << q(util::string_format("0x%06X", u32(cpu.state_int(STATE_GENPCBASE)) & 0xffffff)) << ", \"pc_sym\": " << q(m_db.describe_rom(u32(cpu.state_int(STATE_GENPCBASE)), c.is_hyb))
 					<< ", \"pending\": [";
 			for (size_t j = 0; j < c.queue.size(); j++)
 				o << (j ? ", " : "") << evjson(c.queue[j]);
@@ -1281,6 +1361,10 @@ void s2verify_state::write_report()
 				<< ", \"time\": " << q(m_last_good.time.as_string(9)) << ",\n  \"ref_stack\": " << strlist(m_last_good.ref_stack)
 				<< ",\n  \"hyb_stack\": " << strlist(m_last_good.hyb_stack) << "},\n";
 	}
+	o << " \"checkpoints\": [";
+	for (size_t i = 0; i < m_ckpts.size(); i++)
+		o << (i ? ", " : "") << util::string_format("{\"frame\": %u, \"sync\": %u, \"file\": %s}", m_ckpts[i].frame, unsigned(m_ckpts[i].sync), q(m_ckpts[i].file));
+	o << "],\n";
 	o << " \"soft_warnings\": " << strlist(m_soft_warnings) << ",\n";
 	o << " \"coverage\": {";
 	bool first = true;
@@ -1328,7 +1412,7 @@ void s2verify_state::print_summary()
 		for (auto &c : m_ctx)
 		{
 			auto names = stack_names(c);
-			osd_printf_info("s2verify: %s PC %s, stack:", c.name, m_db.describe_rom(c.sys->maincpu().pc(), c.is_hyb));
+			osd_printf_info("s2verify: %s PC %s, stack:", c.name, m_db.describe_rom(u32(c.sys->maincpu().state_int(STATE_GENPCBASE)), c.is_hyb));
 			for (size_t i = 0; i < names.size() && i < 8; i++)
 				osd_printf_info(" %s%s", i ? "<- " : "", names[i]);
 			osd_printf_info("\n");
@@ -1336,6 +1420,189 @@ void s2verify_state::print_summary()
 	}
 	if (!m_cfg.report.empty())
 		osd_printf_info("s2verify: report written to %s\n", m_cfg.report);
+}
+
+
+//-------------------------------------------------
+//  checkpoints: harness state serialization
+//-------------------------------------------------
+
+namespace {
+struct ser_writer
+{
+	std::vector<u8> &buf; u32 pos = 0; bool overflow = false;
+	ser_writer(std::vector<u8> &b) : buf(b) { }
+	void bytes(const void *p, u32 n) { if (pos + n > buf.size()) { overflow = true; return; } memcpy(&buf[pos], p, n); pos += n; }
+	template <typename T> void v(const T &x) { bytes(&x, sizeof(T)); }
+};
+struct ser_reader
+{
+	const std::vector<u8> &buf; u32 pos = 0, len; bool bad = false;
+	ser_reader(const std::vector<u8> &b, u32 l) : buf(b), len(l) { }
+	void bytes(void *p, u32 n) { if (pos + n > len) { bad = true; memset(p, 0, n); return; } memcpy(p, &buf[pos], n); pos += n; }
+	template <typename T> void v(T &x) { bytes(&x, sizeof(T)); }
+};
+} // anonymous namespace
+
+void s2verify_state::harness_presave()
+{
+	ser_writer w(m_hstate);
+	u32 const magic = 0x53325631; // 'S2V1'
+	w.v(magic);
+	for (auto &c : m_ctx)
+	{
+		u32 n = c.stack.size();
+		w.v(n);
+		for (auto &f : c.stack) { w.v(f.func); w.v(f.entry_sp); w.v(f.replaced); }
+		w.v(c.span_depth);
+		n = c.queue.size();
+		w.v(n);
+		for (auto &e : c.queue) w.v(e);
+		n = c.history.size();
+		w.v(n);
+		for (auto &e : c.history) w.v(e);
+		w.v(c.armed); w.v(c.stopped); w.v(c.seq);
+		u64 at = c.arrival.as_attoseconds(); s32 as = c.arrival.seconds(); w.v(as); w.v(at);
+		w.bytes(c.dirty, sizeof(c.dirty)); w.v(c.vdp_dirty); w.v(c.bypass); w.v(c.bypass_pc); w.v(c.starve);
+		w.v(c.guard_pc); w.v(c.guard_sp); w.v(c.entries);
+		n = c.func_entries.size();
+		w.v(n);
+		w.bytes(c.func_entries.data(), n * 4);
+		n = c.coverage.size();
+		w.v(n);
+		for (auto &kv : c.coverage) { w.v(kv.first); w.v(kv.second); }
+	}
+	w.v(m_parked); w.v(m_parked_checks); w.v(m_irq_grace); w.v(m_first_sync);
+	w.v(m_full_syncs); w.v(m_events_matched); w.v(m_frame); w.v(m_frames_seen); w.v(m_one_sided); w.v(m_last_full_sync_count);
+	w.v(m_last_idle_sync); w.v(m_last_idle_pc); w.v(m_cur_pad); w.v(m_ckpt_resume);
+	w.v(m_last_good.valid); w.v(m_last_good.ev); w.v(m_last_good.frame); w.v(m_last_good.sync);
+	if (w.overflow)
+		osd_printf_error("s2verify: harness state does not fit the checkpoint buffer; checkpoint will not restore correctly\n");
+	m_hstate_len = w.overflow ? 0 : w.pos;
+}
+
+void s2verify_state::harness_postload()
+{
+	ser_reader r(m_hstate, m_hstate_len);
+	u32 magic = 0;
+	r.v(magic);
+	if (magic != 0x53325631)
+	{
+		osd_printf_error("s2verify: checkpoint has no harness state\n");
+		return;
+	}
+	for (auto &c : m_ctx)
+	{
+		u32 n = 0;
+		r.v(n);
+		c.stack.resize(n);
+		for (auto &f : c.stack) { r.v(f.func); r.v(f.entry_sp); r.v(f.replaced); }
+		r.v(c.span_depth);
+		r.v(n);
+		c.queue.resize(n);
+		for (auto &e : c.queue) r.v(e);
+		r.v(n);
+		c.history.resize(n);
+		for (auto &e : c.history) r.v(e);
+		r.v(c.armed); r.v(c.stopped); r.v(c.seq);
+		u64 at; s32 as; r.v(as); r.v(at); c.arrival = attotime(as, at);
+		r.bytes(c.dirty, sizeof(c.dirty)); r.v(c.vdp_dirty); r.v(c.bypass); r.v(c.bypass_pc); r.v(c.starve);
+		r.v(c.guard_pc); r.v(c.guard_sp); r.v(c.entries);
+		r.v(n);
+		c.func_entries.assign(n, 0);
+		r.bytes(c.func_entries.data(), n * 4);
+		r.v(n);
+		c.coverage.clear();
+		for (u32 i = 0; i < n; i++) { u32 k, v; r.v(k); r.v(v); c.coverage[k] = v; }
+	}
+	r.v(m_parked); r.v(m_parked_checks); r.v(m_irq_grace); r.v(m_first_sync);
+	r.v(m_full_syncs); r.v(m_events_matched); r.v(m_frame); r.v(m_frames_seen); r.v(m_one_sided); r.v(m_last_full_sync_count);
+	r.v(m_last_idle_sync); r.v(m_last_idle_pc); r.v(m_cur_pad); r.v(m_ckpt_resume);
+	r.v(m_last_good.valid); r.v(m_last_good.ev); r.v(m_last_good.frame); r.v(m_last_good.sync);
+	if (r.bad)
+		osd_printf_error("s2verify: checkpoint harness state is truncated\n");
+	osd_printf_info("s2verify: resumed from checkpoint at frame %u, sync %u\n", m_frame, unsigned(m_full_syncs));
+	if (m_ckpt_resume)
+	{
+		m_ckpt_resume = false;
+		m_sync_timer->adjust(attotime::zero, 1);
+	}
+	if (!m_tracing && m_cfg.trace_from_sync && m_full_syncs >= m_cfg.trace_from_sync)
+		start_trace();
+}
+
+void s2verify_state::maybe_checkpoint()
+{
+	if (!m_cfg.checkpoint_every_frames || m_cfg.checkpoint_dir.empty() || !m_frame || (m_frame % m_cfg.checkpoint_every_frames))
+		return;
+	std::string const file = util::string_format("%s/ckpt_f%06u.sta", m_cfg.checkpoint_dir, m_frame);
+	m_ckpt_resume = true;
+	machine().immediate_save(file);
+	m_ckpt_resume = false;
+	m_ckpts.push_back({ m_frame, m_full_syncs, file });
+	while (m_ckpts.size() > m_cfg.checkpoint_keep)
+	{
+		std::remove(m_ckpts.front().file.c_str());
+		m_ckpts.pop_front();
+	}
+}
+
+//-------------------------------------------------
+//  instruction tracing
+//-------------------------------------------------
+
+void s2verify_state::start_trace()
+{
+	if (m_tracing || m_cfg.trace_dir.empty())
+		return;
+	for (int i = 0; i < 2; i++)
+	{
+		m_trace[i] = fopen(util::string_format("%s/%s.trace", m_cfg.trace_dir, m_ctx[i].name).c_str(), "w");
+		// hook every instruction (the event flags are separate, so event detection is unchanged)
+		std::fill(m_ctx[i].bitmap.begin(), m_ctx[i].bitmap.end(), ~0U);
+	}
+	m_tracing = true;
+	// the instruction each CPU is stopped in front of will run without another hook call
+	for (int i = 0; i < 2; i++)
+		trace_insn(i, u32(m_ctx[i].sys->maincpu().state_int(STATE_GENPCBASE)) & 0xffffff);
+	osd_printf_info("s2verify: tracing every instruction from sync %u (frame %u)\n", unsigned(m_full_syncs), m_frame);
+}
+
+void s2verify_state::stop_trace()
+{
+	if (!m_tracing)
+		return;
+	m_tracing = false;
+	for (auto &f : m_trace)
+		if (f)
+		{
+			fclose(f);
+			f = nullptr;
+		}
+}
+
+void s2verify_state::trace_note(int idx, const std::string &text)
+{
+	if (m_trace[idx])
+		fprintf(m_trace[idx], "%s\n", text.c_str());
+}
+
+void s2verify_state::trace_insn(int idx, offs_t pc)
+{
+	FILE *f = m_trace[idx];
+	if (!f)
+		return;
+	if (++m_trace_lines > m_cfg.trace_max_lines)
+	{
+		if (m_trace_lines == m_cfg.trace_max_lines + 1)
+			fprintf(f, "# trace_max_lines reached\n");
+		return;
+	}
+	auto &cpu = m_ctx[idx].sys->maincpu();
+	fprintf(f, "I %06X %u", pc, unsigned(cpu.total_cycles()));
+	for (int r = 0; r < 16; r++)
+		fprintf(f, " %08X", u32(cpu.state_int(M68K_D0 + r)));
+	fprintf(f, " %04X\n", u32(cpu.state_int(M68K_SR)));
 }
 
 void s2verify_state::debug_command(const std::vector<std::string_view> &params)
@@ -1368,7 +1635,7 @@ void s2verify_state::debug_command(const std::vector<std::string_view> &params)
 	{
 		for (auto &c : m_ctx)
 		{
-			con.printf("%s: PC %s\n", c.name, m_db.describe_rom(c.sys->maincpu().pc(), c.is_hyb));
+			con.printf("%s: PC %s\n", c.name, m_db.describe_rom(u32(c.sys->maincpu().state_int(STATE_GENPCBASE)), c.is_hyb));
 			for (auto &n : stack_names(c))
 				con.printf("    %s\n", n);
 		}
@@ -1425,6 +1692,7 @@ void s2verify_state::s2verify(machine_config &config)
 {
 	S2V_MDSYS(config, m_ref);
 	S2V_MDSYS(config, m_hyb);
+	config.set_default_layout(layout_s2verify);
 }
 
 ROM_START( s2verify )
