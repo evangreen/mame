@@ -1,0 +1,400 @@
+# s2verify: a lockstep asm-vs-C verification harness for Sonic 2, built on MAME
+
+Status: plan only (nothing built yet). Branch: `s2verify` (local only; push URL disabled).
+
+## 0. Goal
+
+Run two Genesis machines side by side in one MAME process:
+
+* **REF**: the original game, assembled from `~/s2c/s2disasm` (bit-perfect `s2built.bin`).
+* **HYB**: the work-in-progress hybrid ROM, where some functions are replaced by C.
+
+Both machines get the same input. At function boundaries the harness compares
+68k RAM, CPU registers (as each function's register contract says), VDP state and
+sound-side state. On the first difference it stops. It reports the last event where
+the two machines matched, the function whose execution caused the difference, and
+a diff with symbol names. It runs headless and as fast as the host allows, and its
+timing is deterministic.
+
+Out of scope for this plan: writing C translations, choosing the C toolchain, and
+the C-to-ROM link step. This plan defines the interface the hybrid build must meet
+(§4) and provides an asm-only hybrid builder so the harness can be fully tested
+before any C exists.
+
+---
+
+## 1. Key decisions (and why)
+
+| # | Decision | Why |
+|---|----------|-----|
+| D1 | **One MAME process, one new driver (`s2verify`) containing two complete Genesis systems** (`:ref` and `:hyb`), each a self-contained device with its own 68000, Z80, VDP, YM2612/PSG, I/O and RAM. | Two systems in one process share one emulated timeline (D3) and can be compared by direct memory access with no IPC. MAME already supports several CPUs and screens in one driver, and its debugger can inspect both. |
+| D2 | **The hybrid ROM keeps the original layout.** HYB is the original ROM with (a) the first 6 bytes of each replaced function overwritten with `jmp <C impl>` and (b) C code and data appended after the original image (≥ `$100000`, up to the 4 MB that needs no mapper). Every original label, table and data block keeps its address. | Sonic 2 keeps ROM addresses in RAM (object `mappings` pointers, animation scripts, PLC/DMA source addresses, return addresses on the stack). With an identical layout these values are bit-identical in REF and HYB, so RAM can be compared directly with no address translation. The original asm body stays in place behind the `jmp`. That gives a clean way to detect code that bypasses a replacement (§5.6). |
+| D3 | **Time model: shared timeline plus rendezvous.** Both systems start at the same moment, and their VDP, Z80 and YM run on the same global MAME clock. At each sync event the CPU that arrives first is suspended until the other arrives. Both then resume at `T = max(arrival times)`. | When both machines are at sync event N, both VDPs are at the same scanline and the same pending-interrupt state, however many cycles the C code used. The faster machine just sees extra wait states. No cycle counting or reconciliation is needed. |
+| D4 | **Interrupts are gated in the 68000 core.** A pending IRQ is accepted only at a sync event (or a declared idle point, §5.4), and only in both machines at the same event. | This is what you asked for. It removes divergence caused by different instruction counts. With D3, both machines see the same pending level at the same event. |
+| D5 | **Sync events come from PCs, not opcodes.** An *entry* event fires when the PC reaches a known function start, however it got there (`jsr`/`bsr`, `jmp` table, `bra` tail call, exception vector). An *exit* event fires when a shadow-stack frame unwinds (SP rises above the frame's entry SP), which covers `rts`, `rte`, `addq.l #4,sp`, stack resets and tail calls. | Sonic 2 asm uses every one of these tricks. A PC- and SP-based model works the same on REF (asm) and HYB (asm calling C calling asm). |
+| D6 | **Two lockstep modes.** `strict`: every function boundary is a sync event, matching your original description. `focused` (default for daily use): sync events only inside *replaced spans* (from entry to exit of a replaced function, including every function called inside it), plus one frame-boundary sync at each `V_Int` entry. Outside spans both machines run free, with natural interrupt timing. | After a rendezvous both machines run the same code from the same state at the same time, so they stay cycle-identical by construction. Rendezvous and comparison only matter where the code differs. Focused mode is far faster and keeps the original interrupt timing outside the code under test. Strict mode validates that assumption and finds problems earliest. |
+| D7 | **State comparison** uses (a) dirty tracking on 68k RAM via write taps, compared at every event; (b) a full VDP compare whenever a VDP port was written since the last event; (c) a generic deep compare at frame syncs and on demand, which walks every MAME save-state item of each device in `:ref` against its `:hyb` twin (`save_manager::indexed_item`). | Per-event cost stays low. Deep compare covers internal VDP, Z80, YM and I/O state without writing code for each device. |
+| D8 | **Symbol and metadata side files** are generated from the s2disasm build (asl map file plus listing). They are JSON, read by the driver with rapidjson (already in `3rdparty/`). The hybrid build adds its own side file listing replaced functions and C symbols. | Gives symbol names in reports and in the debugger, defines what a "function" is, and defines what to ignore. |
+| D9 | **Scenarios are deterministic.** Input changes and optional RAM pokes are keyed to the *frame index*, defined as the number of `V_Int` entry events. They are applied to both machines inside the `V_Int` rendezvous. MAME live input is never sampled during a scenario run. | Same inputs at the same logical instant in both machines, independent of wall-clock time and throttling. |
+| D10 | **All new code lives in new files** (`src/mame/s2verify/*`, `s2verify/tools/*`). The only edits to existing MAME code are small, opt-in hooks in the 68000 core (and possibly one accessor in the VDP). | Upstream MAME can be rebased onto easily. `megadriv.cpp` is copied into the new system device, not refactored, so upstream Genesis code stays untouched. |
+
+---
+
+## 2. Architecture
+
+```
+                         s2v (MAME subtarget binary)
+ ┌──────────────────────────────────────────────────────────────────────────┐
+ │ driver s2verify_state                                                    │
+ │                                                                          │
+ │  ┌──────────── :ref (s2v_mdsys_device) ───────┐   ┌──── :hyb (same) ────┐ │
+ │  │ m68000 ─ 68k map ─ ROM(ref) RAM I/O VDP Z80│   │ m68000 … ROM(hyb) …│ │
+ │  │   │  ▲ IRQ gate      write taps (RAM, VDP) │   │   │  ▲             │ │
+ │  └───┼──┼─────────────────────────────────────┘   └───┼──┼────────────┘ │
+ │      │  │ pc-hook (bitmap)                           │  │               │
+ │      ▼  │                                            ▼  │               │
+ │  ┌────────────────────────── s2v_harness_device ───────────────────────┐ │
+ │  │ SymbolDB (s2.syms.json + hyb.s2v.json)                              │ │
+ │  │ EventEngine x2 (shadow stack, span tracking, event ring buffer)     │ │
+ │  │ Rendezvous (suspend/resume, timer at max(arrival))                  │ │
+ │  │ IrqArbiter (gate open/close, idle points)                           │ │
+ │  │ Comparator (dirty RAM, VDP, deep save-item compare, contracts)      │ │
+ │  │ ScenarioPlayer / Recorder (frame-keyed pad + pokes)                 │ │
+ │  │ Checkpointer (in-memory save-state ring) / Reporter (text+JSON)     │ │
+ │  │ Debugger commands (s2v …) / UI status overlay                       │ │
+ │  └─────────────────────────────────────────────────────────────────────┘ │
+ └──────────────────────────────────────────────────────────────────────────┘
+
+ s2verify/tools (Python 3):
+   s2v_symgen.py     s2disasm build -> s2.syms.json (+ s2.syms.ld / s2.syms.asm equates)
+   s2v_hybrid.py     ref ROM + replacements (asm now, C .o later) -> hyb ROM + hyb.s2v.json
+   s2v_run.py        batch runner: N scenarios in parallel, collects JSON reports
+   s2v_report.py     pretty-print / compare reports
+```
+
+---
+
+## 3. Side files
+
+### 3.1 `s2.syms.json` (made by `s2v_symgen.py` from the reference build)
+
+How it is generated:
+* Assemble s2disasm with the same asl flags `build.lua` uses, plus `-g MAP` (symbol map with
+  line-to-address data; verify this works with the bundled `build_tools/Mac-arm/asl`). Fall back
+  to parsing the `-L` listing, which has an address for every source line and keeps comments.
+* Check that the output is bit-perfect (`chkbitperfect.lua`), so the side file describes the real ROM.
+
+Contents:
+```jsonc
+{
+  "rom_sha1": "…",                      // the harness refuses to run against a mismatched ROM
+  "functions": [                        // sync-event table
+    {"name":"RandomNumber","start":"0x3390","end":"0x33B6","kind":"sub",
+     "labels":[{"name":"loc_33A8","addr":"0x33A8"}]},         // interior labels (bypass detection)
+    {"name":"Obj01_Init","start":"…","end":"…","kind":"routine"},  // offsetTable / ObjPtr targets
+    {"name":"V_Int","start":"0x408","kind":"interrupt"} ],
+  "idle_points": [ {"name":"WaitForVint.loop","addr":"0x3388"} ],
+  "ram": [ {"name":"Vint_runcount","addr":"0xFFFFFE0C","size":4},
+           {"name":"MainCharacter","addr":"0xFFFFB000","size":64,"type":"sst"} … ],
+  "structs": { "sst": [ {"name":"id","off":0,"size":1}, {"name":"x_pos","off":8,"size":4}, … ] },
+  "object_ram": {"base":"0xFFFFB000","slot_size":64,"slots":…},
+  "vram_regions": [ {"name":"Plane A name table","start":"0xC000","size":"0x2000"}, … ],
+  "compare_ignore": [ {"name":"System stack","start":"…","end":"0xFFFFFE00","rule":"stack"} ]
+}
+```
+
+How function starts are found (union of these, then manual overrides):
+1. Labels with an `S U B R O U T I N E` banner (≈317) and `; End of function X` markers (≈254). These also give end addresses.
+2. Targets of `jsr`, `bsr`, `jsrto`, `jmpto` and `bra`/`jmp` to labels outside the current function.
+3. Entries of `offsetTable` / `offsetTableEntry` and `ObjPtr_*` (`Obj_Index`) tables. These are object and routine dispatch targets, tagged `kind:"routine"`.
+4. Exception vectors (`V_Int`, `H_Int`, error traps).
+5. `s2verify/meta/functions.overrides.json` for manual fixes: add, remove, rename, or set an end address.
+
+A **discovery run** checks the table: the REF machine runs alone in strict mode with call detection
+(the previous opcode was `JSR` `$4E80–$4EBF` or `BSR` `$61xx`). It reports every dynamic call target that
+is not in the table, every table entry never reached, and every function entered through an interior label.
+
+### 3.2 Register contracts: `s2verify/meta/contracts.json`
+
+```jsonc
+{ "default": {"in":"all","out":"all","ccr":"out"},            // strict unless relaxed
+  "RandomNumber": {"in":[], "out":["d0","d1"], "preserve":["d2-d7","a0-a6"], "ccr":"none"},
+  "ObjectMove":   {"in":["a0"], "out":[], "preserve":"all-but:d0,d1", "ccr":"none"} }
+```
+* At an **entry** event, the registers in `in` are compared. At an **exit** event, `out`, `preserve` and (if set) CCR are compared.
+* The default is strict on purpose: a C replacement must reproduce every register the asm leaves behind, unless a contract records that the value is dead. Dead clobbers matter for bug-for-bug fidelity when a caller relies on them.
+* A later helper (not required for v1) can propose contracts from a liveness pass over the asm.
+
+### 3.3 Hybrid side file: `hyb.s2v.json` (made by the hybrid build)
+
+```jsonc
+{ "base_rom_sha1": "…", "hyb_rom_sha1": "…",
+  "replaced": [ {"name":"RandomNumber","asm_start":"0x3390","impl":"RandomNumber_c","impl_addr":"0x100040"} ],
+  "new_code_region": ["0x100000","0x13FFFF"],
+  "idle_points": [ {"name":"s2v_idle","addr":"0x100000"} ],   // marker the C runtime calls in poll loops
+  "symbols": [ {"name":"RandomNumber_c","addr":"0x100040","size":…}, … ] }
+```
+
+### 3.4 Run config: `-s2v_config <file.json>` (the only new MAME command-line option)
+
+```jsonc
+{ "ref_rom":"…/s2built.bin", "hyb_rom":"…/s2hyb.bin",
+  "syms":"…/s2.syms.json", "hyb":"…/hyb.s2v.json", "contracts":"…/contracts.json",
+  "mode":"focused", "scenario":"…/ehz1_run.s2v", "report":"out/report.json",
+  "arm_at":"V_Int",                      // compare starting at this event (skips the boot checksum)
+  "deep_compare_every_frames":1, "checkpoint_every_frames":600, "checkpoint_ring":16,
+  "on_mismatch":"break|exit|log", "stop_after_mismatches":1 }
+```
+The driver loads both ROMs into plain ROM regions (`$000000–$3FFFFF`, no mapper) and checks their SHA1 values against the side files.
+
+---
+
+## 4. Rules the hybrid ROM must follow
+
+1. The original image stays byte-identical except for (a) the `jmp abs.l` at each replaced function's entry and (b) the header ROM-end address and checksum.
+2. Replaced functions must be at least 6 bytes long. A shorter one gets a `bra.w` to a trampoline in its own padding, or is not replaced (the builder flags this).
+3. Replacement code and data live in `new_code_region`.
+4. Any busy-wait loop in replacement code that waits for an interrupt or for hardware calls the `s2v_idle` stub (a single `rts`, so it costs nothing on real hardware).
+5. Replacement code calls original functions at their original entry addresses, never at interior labels.
+6. The build emits `hyb.s2v.json`.
+
+`s2v_hybrid.py` implements this now for **asm replacements**. It assembles a standalone file with
+asl at `org $100000`, against equates generated from `s2.syms.json`, then patches the ROM, fixes the
+header and writes the side file. The C path later reuses the same patcher with an ELF from a
+68k cross compiler, using the generated `s2.syms.ld` as the linker script for globals.
+
+---
+
+## 5. Sync semantics (precise spec)
+
+### 5.1 Events
+Each machine produces a stream of events: `ENTRY(f)`, `EXIT(f)`, `IDLE`, `IOSYNC(addr, kind)`, `FRAME` (= `ENTRY(V_Int)`).
+* **ENTRY(f)**: the instruction about to execute is at `f.start` (for HYB that is the `jmp` instruction, so both machines see the same PC).
+* **EXIT(f)**: at an instruction boundary, the shadow-stack top frame has `entry_sp < SP`, so it unwound. Several frames can exit at once (tail calls, `addq.l #4,sp`). They are emitted innermost first. Unwinding is also checked lazily before every ENTRY.
+* Shadow-stack frames record `{func, entry_sp, entry_event_idx, caller_pc, is_replaced, in_c}`.
+
+### 5.2 Matching
+At a rendezvous both machines must present the *same event kind and function*. Otherwise the
+harness reports a `SEQUENCE` mismatch, with both event streams around the point. In focused mode,
+events are produced only while either machine is inside a replaced span (plus FRAME).
+
+### 5.3 What is compared at an event
+* **CPU**: PC (same function address); registers per contract; SR interrupt mask and S bit always;
+  CCR per contract; SP only when HYB's shadow stack has no C frame (inside C, SP and the return
+  addresses into C legitimately differ).
+* **68k RAM** `$FF0000–$FFFFFF`: union of dirty 64-byte blocks from both machines since the last
+  compare, then a full compare at FRAME. Ignore rules: the dead stack below the lower of the two SPs,
+  plus `compare_ignore`. The live stack above SP is compared only for asm frames (phase 2 refinement).
+  Note: `ObjectsManager_Init` clears part of the stack area (see the comment at `System_Stack` in
+  `s2.constants.asm`), so the stack ignore must be computed from SP, not set statically.
+* **VDP** (when either machine wrote `$C00000–$C0001F` since the last compare): VRAM, CRAM, VSRAM,
+  registers, the command/address latch (code, address, write-pending), and IRQ pending bits. HV counters are compared as a time-alignment check.
+* **Sound side**: Z80 bus-request and reset state, plus the 68k-to-Z80 mailbox bytes (the sound
+  queue in Z80 RAM) as hard checks. Full Z80 RAM, Z80 registers and YM state are deep-compare items,
+  hard at FRAME (soft per event, configurable).
+* **Deep compare** (at FRAME, on demand, and on any mismatch to widen the report): every save item
+  under `:ref:*` against the same item under `:hyb:*`, minus a small ignore list (timer bookkeeping, render scratch).
+
+### 5.4 Interrupts
+* The 68000 core gets a gate: while it is closed, `update_interrupt()` acts as if `m_int_level`
+  were 0. The real pending state is kept, so opening the gate re-evaluates it. VDP acknowledge still uses the normal IACK path.
+* The gate opens for exactly one instruction boundary. That is the sync event, which happens in
+  both machines at the same global time thanks to D3. An interrupt taken there produces `ENTRY(V_Int)` or `ENTRY(H_Int)` in both.
+* **Idle points**: a busy-wait loop that waits for an interrupt (`WaitForVint`'s
+  `tst.b (Vint_routine).w / bne.s -`, the C `s2v_idle` stub) has no function boundaries, so a gated
+  interrupt would never arrive and both machines would hang. An idle point is a *soft* event: its
+  count is not matched. A machine at an idle point waits until the other machine is also at an idle
+  point (or the other produces a hard event, which is a `SEQUENCE` mismatch). Then any pending interrupt is delivered to both.
+* **Starvation detector**: if a machine executes more than about 2 frames of cycles with an
+  unmasked IRQ pending and no event, the harness stops with an `IRQ_STARVATION` report: PC with
+  symbol name, the loop's address range, and a hint to add an idle point.
+* Focused mode: gating applies only while inside a replaced span. Outside spans, interrupts are natural.
+
+### 5.5 I/O sync (inside spans)
+Writes to the Z80 bus request/reset registers (`$A11100`, `$A11200`) and YM ports, made inside a
+span, become `IOSYNC` hard events: matched in order and rendezvoused in time. This makes the Z80's
+run windows identical in both machines, so the Z80 state stays bit-identical. The address list is
+configurable. Reads of timing-sensitive registers inside spans (VDP status, HV counter, Z80 RAM) are
+logged per span. They are not synced, but a mismatch report shows them side by side so timing
+effects can be told apart from logic bugs.
+
+### 5.6 Other HYB-only checks
+* **Bypass**: HYB executes inside the original body of a replaced function at any address other
+  than its entry (for example a branch to an interior label). Reported as `BYPASS`, with the source PC.
+* **Stray**: HYB's PC leaves ROM and RAM in a way REF never does, a C bus error, or an illegal instruction. Reported as `CRASH`, with the last events.
+
+### 5.7 Rendezvous mechanics (MAME)
+* The PC hook runs inside the CPU's `execute_run`. When an event is due, the harness records the
+  event and the CPU's `local_time()`, suspends that CPU (`suspend(SUSPEND_REASON_HALT, true)`) and calls `abort_timeslice()`.
+* When both have arrived, a timer fires at `T = max(t_ref, t_hyb)`. At that point all devices of
+  both systems are at time T. Its callback compares state, decides the interrupt, applies scenario
+  actions (at FRAME), updates the ring buffer, then resumes both CPUs (or breaks or exits on a mismatch).
+* The Z80s are never suspended by the harness. They follow the global clock and bus requests.
+
+---
+
+## 6. Scenarios and input
+
+* The **controller** in each system is replaced by a harness-driven 3-button pad (6-button optional)
+  that returns a shared value latched at FRAME. The TH-select protocol is emulated per system, so `ReadJoypads` works unchanged.
+* **Scenario file** (`*.s2v`, line-based, symbols resolved through `s2.syms.json`):
+  ```
+  arm event=V_Int
+  at 0      pad1 -
+  at 180    pad1 START
+  at 181    pad1 -
+  at 400    poke.b Current_Zone 0x00    # applied to both machines at that FRAME rendezvous
+  at 400    poke.b Game_Mode GameModeID_Level
+  at 420..900 pad1 RIGHT
+  at 650    pad1 RIGHT+C
+  expect_reached RandomNumber            # fails the run if a listed replaced function was never entered
+  end 5000                               # pass if no mismatch by frame 5000
+  ```
+* **Record mode**: play interactively (REF on screen, HYB in lockstep). The harness latches live
+  input at each FRAME and writes a `.s2v` file, so a hand-played session becomes a regression test.
+* **Speed**: `-nothrottle -video none -sound none` (plus the harness exiting on pass or fail). The
+  emulated timeline does not depend on the host, so a scenario gives an identical result on every run.
+* **Coverage report** for each run: entry and exit counts per replaced function, and which
+  instructions of the REF asm body ran (basic-block coverage from the REF PC hook). This shows whether
+  a scenario actually exercised the code that was translated.
+
+---
+
+## 7. Reports, debugging and UI
+
+* **Mismatch report** (text plus `report.json`):
+  * Kind (`STATE`, `REGS`, `SEQUENCE`, `IRQ_STARVATION`, `BYPASS`, `CRASH`, `TIMING`), frame number, event index, global emulated time.
+  * **Last good event**: the previous rendezvous (event index, frame, kind, function) and the last full-deep-compare match.
+  * **Culprit**: the innermost function on each shadow stack during the failing span (on HYB this is
+    the C function, with its C symbol name), plus both full shadow stacks.
+  * **Diff**: RAM differences grouped by symbol (`MainCharacter.x_vel (slot 0 +$10): ref=$0400
+    hyb=$0380`), object slots decoded with SST field names, VDP registers by name, VRAM differences
+    grouped by `vram_regions`, CRAM entries, registers.
+  * The last K (default 256) events from each machine, and the logged timing-sensitive reads for the span.
+* **Debugger** (`-debug`): on a mismatch the harness calls `debugger_break`, with both systems
+  stopped at the rendezvous. New console commands, registered as in `chihiro.cpp` / `model2_m.cpp`:
+  `s2v diff`, `s2v stack`, `s2v events [n]`, `s2v sym <addr>`, `s2v cmp` (force a deep compare),
+  `s2v mode strict|focused`, `s2v rewind` (§7.1). The MAME debugger already lets you switch between
+  `:ref:maincpu` and `:hyb:maincpu` and open memory or disassembly views of each. Symbols are
+  exported to the debugger's symbol table so expressions like `bp RandomNumber` work.
+* **UI**: a layout with both screens side by side and a one-line overlay: mode, frame, event index, status, last mismatch.
+
+### 7.1 Checkpoints and rewind
+Every `checkpoint_every_frames` (at a FRAME rendezvous, where both systems are quiescent) the harness
+saves a full in-memory save state of the whole machine (both systems plus the harness's own state:
+shadow stacks, event counters, scenario position). It keeps a ring of them. On a mismatch, `s2v rewind`
+(or `"on_mismatch":"rewind_trace"` in batch mode) reloads the latest checkpoint before the failure,
+re-runs deterministically to it with instruction tracing on for both CPUs, and writes `ref.trace`,
+`hyb.trace` and a merged side-by-side trace of the failing span with symbol names.
+
+---
+
+## 8. MAME implementation outline (files)
+
+New:
+* `src/mame/s2verify/s2v_mdsys.{h,cpp}`: `s2v_mdsys_device`, one Genesis system as a device. It is
+  copied and adapted from `md_core_state`/`md_base_state` (`src/mame/sega/megadriv.{h,cpp}`, about
+  1000 lines): the 68k and Z80 maps, Z80 bus and reset, bank register, I/O ports, the
+  `sega315_5313` VDP with its scanline timer, YM2612 and PSG, RAM, and the TAS callback. NTSC USA only.
+* `src/mame/s2verify/s2verify.cpp`: the driver. Two `s2v_mdsys_device`s (`ref`, `hyb`), two screens,
+  a layout, the harness device, and ROMs loaded from the config. Registered in `src/mame/mame.lst`.
+* `src/mame/s2verify/s2v_harness.{h,cpp}`: rendezvous, interrupt arbiter, scenario player and recorder, checkpoints, reporter, debugger commands.
+* `src/mame/s2verify/s2v_events.{h,cpp}`: shadow stack, span tracking, event ring buffer.
+* `src/mame/s2verify/s2v_compare.{h,cpp}`: dirty bitmap, VDP compare, deep save-item compare, contract evaluation, diff formatting.
+* `src/mame/s2verify/s2v_symbols.{h,cpp}`: loads the side files (rapidjson), address-to-symbol lookup, struct decoding.
+* `src/mame/s2verify/s2v_pad.{h,cpp}`: the harness-driven controller.
+* `src/mame/layout/s2verify.lay`.
+
+Edits to existing files (small and guarded):
+* `src/devices/cpu/m68000/m68000.{h,cpp}`: (1) an optional instruction-boundary hook, checked by
+  a branch on a bitmap pointer in the existing `m_inst_state >= S_first_instruction` block of
+  `execute_run()` (one bit per word of ROM, 256 KB, plus a RAM-range test for code in RAM and a
+  "hook everything" flag for discovery and tracing); (2) an interrupt gate in `update_interrupt()`,
+  plus `set_irq_gate(bool)`; (3) a getter for the previous opcode (`m_ird`) for call detection. The
+  cost when unused is one predictable branch per instruction. Other drivers are unaffected.
+* `src/devices/video/315_5313.h`: read-only accessors for the VRAM, CRAM, VSRAM, registers and the
+  command latch, unless the save-item path is fast enough (decided in phase 1).
+* `src/emu/emuopts.{h,cpp}`: the `-s2v_config` option (or, to avoid touching emu: read the
+  `S2V_CONFIG` environment variable; decided in phase 0).
+
+Build: a SOURCES-limited subtarget, e.g.
+`make SUBTARGET=s2v SOURCES=src/mame/s2verify/s2verify.cpp REGENIE=1 -j14`, which produces the `s2v`
+binary with only the needed devices, building in minutes instead of a full MAME build. macOS
+prerequisites: `brew install sdl2` (not installed now), plus `lua` (5.4) to run s2disasm's `build.lua`.
+
+---
+
+## 9. Milestones
+
+Each phase ends with its acceptance tests passing. Tests live in `s2verify/tests/` and run with `s2v_run.py`.
+
+**Phase 0: Tooling baseline (≈1–2 days)**
+* Install prerequisites. Build the stock `genesis` driver as a SOURCES subtarget and confirm Sonic 2
+  (`s2built.bin`) boots headless with `-nothrottle -video none`. Record the speed (emulated seconds per wall second).
+* Build s2disasm and confirm it is bit-perfect. Write `s2v_symgen.py` and produce `s2.syms.json`.
+* Accept: a ROM SHA1 match, about 300+ functions with start and end addresses, every RAM label with a size, and SST struct fields.
+
+**Phase 1: Dual system, free running (≈3–5 days)**
+* `s2v_mdsys_device` plus the `s2verify` driver. Two systems run the same ROM side by side with both screens.
+* Deep save-item compare at each `V_Int` (found through the PC hook, no gating yet).
+* Accept: REF and REF run 20,000 frames of attract and demo mode with zero deep-compare differences (determinism and isolation of the two systems).
+
+**Phase 2: Event engine and strict lockstep (≈1–2 weeks)**
+* 68000 hooks (PC bitmap, IRQ gate). Shadow stack, rendezvous, interrupt arbiter, idle points, starvation detector.
+* Per-event comparator (dirty RAM, VDP, contracts with the default strict rules) and the first text and JSON report.
+* The discovery run fixes the function table (overrides file).
+* Accept: (a) REF vs REF in strict mode: zero mismatches over attract mode, and a scripted EHZ 1
+  run that is bit-identical across 3 runs; (b) the event stream of REF in strict mode matches a
+  separately generated MAME trace of the same run (cross-check of the shadow stack).
+
+**Phase 3: Asm-only hybrid builder and harness self-tests (≈1 week)**
+* `s2v_hybrid.py`: detour patcher, appended region, header fix-up, `hyb.s2v.json`.
+* Self-test hybrids:
+  * **Equivalent but slower or faster**: replace `RandomNumber`, `CalcSine`, `ObjectMove`,
+    `DisplaySprite`, `AnimateSprite`, `ProcessDMAQueue` and one `Vint_*` sub-handler with copies that
+    run 2–50× slower (padding loops) or use different instruction sequences. Expect **no mismatch**
+    in strict and focused modes, including runs slow enough to cause lag frames. This proves D3 and D4.
+  * **Mutants**: one-byte bugs in those copies (wrong immediate, inverted branch, skipped store,
+    wrong VDP register value, dead-register clobber against a strict contract, wrong CCR, extra or
+    missing call to a subroutine, a `stopZ80` added). Expect each one to be caught **at the right
+    function and event**, with the right diff kind (`STATE`, `REGS`, `SEQUENCE`, `IOSYNC`).
+  * A replaced `WaitForVint` without `s2v_idle` should give `IRQ_STARVATION`, not a hang; with `s2v_idle` it should give no mismatch.
+  * A branch into an interior label of a replaced function should give `BYPASS`.
+* Accept: every self-test gives the expected result, automated.
+
+**Phase 4: Scenarios, focused mode and speed (≈1 week)**
+* Scenario player and recorder, pokes, `expect_reached`, coverage report.
+* Focused mode, I/O sync, deep compare at FRAME.
+* Accept: phase 3's suite passes in focused mode as well. Targets: headless focused mode ≥ 10×
+  real time and strict mode ≥ 1× real time on this M4 Pro (to be tuned after phase 0 measurements).
+  `s2v_run.py` runs N scenarios in parallel processes, with exit codes 0 = pass, 1 = mismatch,
+  2 = harness or config error, 3 = starvation or timeout.
+
+**Phase 5: Debugging features (≈1 week)**
+* Debugger commands, symbol export, side-by-side layout and overlay, checkpoint ring, `rewind_trace` with merged traces, the polished diff report (object-slot decoding, VRAM regions).
+* Accept: for a phase 3 mutant, the report together with the merged trace points to the faulty instruction in under a minute of human reading.
+
+**Phase 6: C hand-off (separate plan)**
+* The same patcher links a 68k ELF (C toolchain chosen in that plan) using `s2.syms.ld`. The first
+  real C functions (leaf helpers such as `RandomNumber`, `CalcSine`) run through the harness.
+
+---
+
+## 10. Risks and open questions
+
+| Risk | Mitigation |
+|------|------------|
+| A function table built by heuristics on the disassembly gets interior labels or shared tails wrong. | Discovery runs, the overrides file, and the `BYPASS` and `SEQUENCE` diagnostics. Object routine tables are explicit `kind:"routine"` entries. |
+| C code reorders or merges calls (inlining) and so changes the event sequence. | Bug-for-bug policy: the C code calls the same subroutines in the same order. Per-function `inline_ok` exceptions in `contracts.json` hide named callee events for a given caller. |
+| Rendezvous overhead in strict mode (perhaps 10⁵ events per emulated second). | Focused mode is the default. Rendezvous is skipped when both CPUs arrive at the same local time (common outside spans). The 64-byte dirty granularity is tunable. |
+| Timing-sensitive reads inside C spans (VDP status or HV polling) differ even though the logic is equivalent. | Logged per span and shown in reports. If needed, extend I/O sync to those reads, or route polling through `s2v_idle`. |
+| The Z80 drifts when bus-request windows differ. | I/O sync on `$A11100` and `$A11200` inside spans. Z80 internals are soft per event and hard at FRAME. |
+| The boot checksum loop differs (the hybrid ROM is longer and its header differs). | Comparison starts at `arm_at` (the first `V_Int`). HYB keeps a valid checksum, so it never takes the checksum-error path. |
+| Gating interrupts to sync events changes raster timing (H_Int water palette lines) compared with real hardware. | Same in both machines, so it does not affect verification. Only visible in strict mode inside spans. |
+| Save states in MAME restore all needed state (both systems plus the harness). | Phase 5 test: checkpoint, run, rewind, re-run must reproduce event indices and hashes exactly. |
+| Upstream MAME churn in the m68000 core. | Hooks are small and isolated in one commit. Rebase only when needed. |
+
+Assumption to confirm: replaced C code is compiled to **68000 code inside the hybrid ROM**, so HYB is
+a real Genesis ROM and the end product is a Genesis game written in C. If you instead want native
+(host) C that MAME calls when HYB reaches a replaced entry (HLE-style), the harness design is
+unchanged except for one extra "native thunk" mechanism in the HYB system. That would be a phase 6 variant.
