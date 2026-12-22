@@ -71,9 +71,12 @@ Added after the first status update:
   links it against `s2.syms.ld`, and generates register-file thunks (`struct s2_regs`). The runtime is
   `sonic2c/runtime/s2rt.S` (`s2_call`, `s2v_idle`, SR access). Headers: `include/s2/{ram,rom,sst,constants,rt}.h`.
 
-* **Private C stack.** Thunks switch to `$FFF100`-`$FFF5FF` (1280 bytes that REV01 never uses).
-  The region is excluded from comparison, and the run fails with `CSTACK` if the original game writes
-  it after boot.
+* **Private C stack.** Thunks switch to a private stack, excluded from comparison; the run fails with
+  `CSTACK` if the original game writes it after boot. First `$FFF100`-`$FFF5FF` (1280 bytes REV01 never
+  uses); once C called C a dozen levels deep (the player object) that overflowed, so `s2v_mdsys` now maps
+  64 KB of extra RAM at `$200000`-`$20FFFF` (the cartridge SRAM area, which Sonic 2 never enables) and
+  that is the default C stack. The final C game will not need it: the register-file calling convention
+  is a verification artifact.
 * **Headless runs** set `SDL_VIDEODRIVER=dummy`/`SDL_AUDIODRIVER=dummy`. Without them SDL on macOS
   blanked the display even with `-video none`.
 
@@ -81,6 +84,9 @@ Added after the first status update:
   random inputs, compared at the function's exit, then RAM and registers are restored. Finds bugs
   in branches gameplay does not reach (self-test `c_calcangle_zero_inject`).
 * **Screenshots** (`at <frame> snap`) for finding out what a scenario is doing.
+* **Routines that return past their caller** (`addq.l #4,sp`): the C version ends where the original
+  frame ends and sets a flag (sr bit 14, which the 68000 does not have) that the thunk hands to
+  `s2_call` (via a word at the bottom of the C stack); the C caller finishes the work.
 * **No-progress watchdog**: HANG when there is no rendezvous at all for `hang_frames` (120 during an
   injected call), e.g. both systems stuck in `ErrorTrap`.
 

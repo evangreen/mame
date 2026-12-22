@@ -229,6 +229,9 @@ void s2v_mdsys_device::serial_w(offs_t offset, u16 data)
 void s2v_mdsys_device::m68k_map(address_map &map)
 {
 	map(0x000000, 0x3fffff).rom().share(m_rom);
+	// s2verify: 64 KB of extra RAM in the (unused) cartridge SRAM area for the hybrid's private C
+	// stack.  Sonic 2 never maps SRAM, so the original game never touches it.
+	map(0x200000, 0x20ffff).ram();
 
 	map(0xa00000, 0xa01fff).before_delay(NAME([](offs_t) { return 1; })).rw(FUNC(s2v_mdsys_device::read_z80_ram), FUNC(s2v_mdsys_device::write_z80_ram));
 	map(0xa02000, 0xa03fff).before_delay(NAME([](offs_t) { return 1; })).w(FUNC(s2v_mdsys_device::write_z80_ram));

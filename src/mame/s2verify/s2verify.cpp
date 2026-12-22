@@ -570,6 +570,17 @@ void s2verify_state::install_taps(sysctx &c)
 					}
 				}
 			}));
+	if (idx == 0 && m_db.cstack_end && m_db.cstack_start < 0xe00000)
+		c.taps.push_back(space.install_write_tap(m_db.cstack_start, m_db.cstack_end - 1, "s2v_cstack",
+				[this, &c] (offs_t offset, u16 &data, u16 mem_mask) {
+					if (!m_cstack_violation && m_frames_seen)
+					{
+						// the original game writes the extra RAM the hybrid uses as its C stack
+						m_cstack_violation = true;
+						m_cstack_violation_addr = offset & 0xffffff;
+						m_cstack_violation_pc = u32(c.sys->maincpu().state_int(STATE_GENPCBASE)) & 0xffffff;
+					}
+				}));
 	if (idx == 0 && m_profiling)
 		c.taps.push_back(space.install_read_tap(0xe00000, 0xffffff, "s2v_prof_read",
 				[this] (offs_t offset, u16 &data, u16 mem_mask) { prof_ram(offset, mem_mask, false); }));
