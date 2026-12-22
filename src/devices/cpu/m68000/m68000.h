@@ -81,6 +81,9 @@ public:
 	// Only valid while stopped at a boundary (after the hook returned true): take the
 	// acceptable pending interrupt instead of executing the instruction.
 	bool take_irq_at_boundary();
+	// After changing the PC (STATE_GENPCBASE) of a CPU stopped by the boundary hook: run the hook again
+	// for the new instruction when execution resumes.
+	void clear_boundary_skip() { m_boundary_skip = false; }
 
 protected:
 	struct mmu_disabled : public mmu {

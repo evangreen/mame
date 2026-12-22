@@ -21,6 +21,8 @@
 #include "s2v_symbols.h"
 
 #include "debugger.h"
+#include "emuopts.h"
+#include "video.h"
 #include "debug/debugcon.h"
 
 #include "s2verify.lh"
@@ -36,7 +38,10 @@ namespace {
 
 using namespace s2v;
 
-enum : u8 { F_START = 1, F_IDLE = 2, F_BODY = 4, F_COVER = 8 };
+enum : u8 { F_START = 1, F_IDLE = 2, F_BODY = 4, F_COVER = 8, F_SENTINEL = 16 };
+
+// Return address used for injected calls: an unused, never-executed ROM word in both images.
+constexpr u32 INJECT_SENTINEL = 0x3FFFF0;
 enum : u8 { EV_ENTRY = 0, EV_EXIT, EV_IDLE, EV_IO };
 
 const char *const ev_names[] = { "ENTRY", "EXIT", "IDLE", "IOSYNC" };
@@ -96,6 +101,22 @@ struct sysctx
 	u32 guard_pc = ~0U, guard_sp = 0;   // suppress re-entry after an interrupt taken at an entry boundary
 	u64 entries = 0;
 	std::vector<u32> func_entries;      // per function, entries since arming
+	bool at_sentinel = false;           // returned from an injected call
+};
+
+// 'inject' scenario directive: call a function directly in both systems with the same random inputs
+struct reg_spec { int reg; enum { VAL, RAND, OBJ } kind; u32 value; u32 mask; };
+struct fill_spec { int reg; u32 addr; s32 off; u32 len; u8 mask; };
+struct inject_t
+{
+	u32 frame = 0;
+	int func = -1;
+	u32 count = 1, per_frame = 16, done = 0;
+	u64 rng = 0;
+	std::vector<reg_spec> regs;
+	std::vector<fill_spec> fills;
+	bool rand_ccr = false;
+	std::string text;
 };
 
 class s2verify_state : public driver_device
@@ -170,6 +191,19 @@ private:
 	void prof_ram(offs_t offset, u16 mem_mask, bool write);
 	void write_profile();
 
+	// injected calls
+	std::vector<inject_t> m_injects;
+	int m_inj_active = -1;              // index into m_injects while a batch runs
+	u32 m_inj_left = 0;                 // calls left in this frame's batch
+	std::string m_inj_desc;             // description of the call in progress (for reports)
+	u64 m_inj_calls = 0;
+	struct { u32 regs[16]; u32 sr; u32 pc; std::vector<u16> ram; } m_inj_snap[2];
+	bool start_injection_if_due();
+	void inject_one();
+	void inject_restore(bool resume_game);
+	static u64 xorshift(u64 &s) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
+
+	u32 m_nosync_ticks = 0;
 	bool m_cstack_violation = false;
 	u32 m_cstack_violation_addr = 0, m_cstack_violation_pc = 0;
 
@@ -198,6 +232,7 @@ private:
 	std::vector<pad_change> m_pad_changes;
 	std::vector<poke_t> m_pokes;
 	std::vector<std::string> m_expect_reached;
+	std::vector<u32> m_snap_frames;
 	u32 m_end_frame = 0;
 	bool m_have_scenario = false;
 	u8 m_cur_pad[2] = {0, 0};
@@ -359,6 +394,77 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 			ep.p.text = line;
 			m_entry_pokes.push_back(ep);
 		}
+		else if (tok[0] == "inject")
+		{
+			// inject <frame> <Function> [count=N] [per_frame=K] [seed=S] [dN|aN=<val|rand|rand:MASK|obj>] [ccr=rand]
+			//        [fill=<aN|sym>[+off]:<len>]
+			if (tok.size() < 3)
+				return bad("expected: inject <frame> <Function> [count=N] [per_frame=K] [seed=S] [reg=spec] [fill=base:len]");
+			inject_t in;
+			in.frame = strtoul(tok[1].c_str(), nullptr, 0);
+			for (int f = 0; f < int(m_db.functions.size()); f++)
+				if (m_db.functions[f].name == tok[2])
+					in.func = f;
+			if (in.func < 0)
+				return bad("unknown function '" + tok[2] + "'");
+			u64 seed = 0x9E3779B97F4A7C15ULL;
+			for (char ch : tok[2])
+				seed = (seed ^ u8(ch)) * 0x100000001B3ULL;
+			for (size_t i = 3; i < tok.size(); i++)
+			{
+				auto eq = tok[i].find('=');
+				if (eq == std::string::npos)
+					return bad("expected key=value: " + tok[i]);
+				std::string const k = tok[i].substr(0, eq), v = tok[i].substr(eq + 1);
+				if (k == "count") in.count = strtoul(v.c_str(), nullptr, 0);
+				else if (k == "per_frame") in.per_frame = std::max<u32>(1, strtoul(v.c_str(), nullptr, 0));
+				else if (k == "seed") seed = strtoull(v.c_str(), nullptr, 0) * 0x9E3779B97F4A7C15ULL + 1;
+				else if (k == "ccr") in.rand_ccr = (v == "rand");
+				else if (k == "fill")
+				{
+					fill_spec fs{ -1, 0, 0, 0, 0xff };
+					auto colon = v.find(':');
+					if (colon == std::string::npos)
+						return bad("fill=<aN|sym>[+off]:<len>[:<byte mask>]");
+					std::string rest = v.substr(colon + 1);
+					auto colon2 = rest.find(':');
+					fs.len = strtoul(rest.substr(0, colon2).c_str(), nullptr, 0);
+					if (colon2 != std::string::npos)
+						fs.mask = u8(strtoul(rest.substr(colon2 + 1).c_str(), nullptr, 0));
+					std::string base = v.substr(0, colon);
+					auto plus = base.find_first_of("+-", 1);
+					if (plus != std::string::npos)
+					{
+						fs.off = strtol(base.substr(plus + 1).c_str(), nullptr, 0) * (base[plus] == '-' ? -1 : 1);
+						base = base.substr(0, plus);
+					}
+					if (base.size() == 2 && (base[0] == 'a' || base[0] == 'd') && isdigit(u8(base[1])))
+						fs.reg = (base[0] == 'a' ? 8 : 0) + base[1] - '0';
+					else if (!m_db.resolve(base, fs.addr))
+						return bad("unknown fill base '" + base + "'");
+					in.fills.push_back(fs);
+				}
+				else if (k.size() == 2 && (k[0] == 'd' || k[0] == 'a') && k[1] >= '0' && k[1] <= '7')
+				{
+					reg_spec rs{ (k[0] == 'a' ? 8 : 0) + k[1] - '0', reg_spec::VAL, 0, 0xffffffff };
+					if (rs.reg == 15)
+						return bad("a7 cannot be injected");
+					if (v == "rand") rs.kind = reg_spec::RAND;
+					else if (v.rfind("rand:", 0) == 0) { rs.kind = reg_spec::RAND; rs.mask = strtoul(v.substr(5).c_str(), nullptr, 0); }
+					else if (v == "obj") rs.kind = reg_spec::OBJ;
+					else if (!m_db.resolve(v, rs.value))
+						return bad("cannot evaluate '" + v + "'");
+					else if (rs.value >= 0xff0000 && rs.value <= 0xffffff && !isdigit(u8(v[0])) && v[0] != '$')
+						rs.value |= 0xff000000;   // RAM symbols as the game loads them: lea (sym).w sign-extends
+					in.regs.push_back(rs);
+				}
+				else
+					return bad("unknown inject option '" + k + "'");
+			}
+			in.rng = seed | 1;
+			in.text = line;
+			m_injects.push_back(in);
+		}
 		else if (tok[0] == "expect_reached")
 		{
 			for (size_t i = 1; i < tok.size(); i++)
@@ -366,8 +472,8 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 		}
 		else if (tok[0] == "at")
 		{
-			if (tok.size() < 4)
-				return bad("expected: at <frame>[..<frame>] <pad1|pad2|poke.b|poke.w|poke.l> ...");
+			if (tok.size() < 4 && !(tok.size() == 3 && tok[2] == "snap"))
+				return bad("expected: at <frame>[..<frame>] <pad1|pad2|poke.b|poke.w|poke.l|snap> ...");
 			u32 f0, f1;
 			auto dots = tok[1].find("..");
 			if (dots != std::string::npos)
@@ -388,6 +494,8 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 				if (dots != std::string::npos)
 					m_pad_changes.push_back({f1 + 1, port, 0});
 			}
+			else if (tok[2] == "snap")
+				m_snap_frames.push_back(f0);
 			else if (tok[2] == "poke.b" || tok[2] == "poke.w" || tok[2] == "poke.l")
 			{
 				if (tok.size() < 5)
@@ -435,6 +543,7 @@ void s2verify_state::build_maps(sysctx &c, bool hyb)
 	}
 	for (u32 a : hyb ? m_db.idle_hyb : m_db.idle_ref)
 		set(a, F_IDLE);
+	set(INJECT_SENTINEL, F_SENTINEL);
 }
 
 void s2verify_state::install_taps(sysctx &c)
@@ -783,6 +892,11 @@ bool s2verify_state::on_boundary(int idx, offs_t pc, u16 prev_op)
 	}
 	if (f & F_START)
 		want_stop |= enter(c, pc, sp);
+	if ((f & F_SENTINEL) && m_inj_active >= 0)
+	{
+		c.at_sentinel = true;
+		want_stop = true;
+	}
 	if ((f & F_IDLE) && c.armed && cpu.irq_gate_closed())
 	{
 		queue_event(c, EV_IDLE, c.stack.empty() ? -1 : c.stack.back().func, pc, sp);
@@ -823,6 +937,8 @@ void s2verify_state::stop(sysctx &c)
 
 void s2verify_state::resume(sysctx &c)
 {
+	if (c.at_sentinel)
+		return; // returned from an injected call: wait for the other system
 	c.stopped = false;
 	c.sys->maincpu().resume(SUSPEND_REASON_HALT);
 }
@@ -871,6 +987,8 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 	if (param == 1)
 	{
 		// continuing after loading a checkpoint that was taken just before resuming at a frame sync
+		if (start_injection_if_due())
+			return;
 		resume(r);
 		resume(h);
 		return;
@@ -928,6 +1046,15 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 	}
 	if (!matched)
 	{
+		if (m_inj_active >= 0 && r.at_sentinel && h.at_sentinel)
+		{
+			// an injected (non-replaced, so event-less) call returned in both systems
+			event e;
+			e.kind = EV_EXIT;
+			e.func = m_injects[m_inj_active].func;
+			full_sync(e);
+			return;
+		}
 		resume(r);
 		resume(h);
 		return;
@@ -996,6 +1123,12 @@ void s2verify_state::full_sync(const event &last)
 	m_last_good.ref_stack = stack_names(r);
 	m_last_good.hyb_stack = stack_names(h);
 
+	if (m_inj_active >= 0 && r.at_sentinel && h.at_sentinel)
+	{
+		// an injected call returned in both systems and its exit state matched
+		inject_restore(true);
+		return;
+	}
 	if (last.kind == EV_ENTRY && last.func == m_vint_func)
 	{
 		on_frame();
@@ -1049,7 +1182,11 @@ void s2verify_state::full_sync(const event &last)
 		}
 	}
 	if (last.kind == EV_ENTRY && last.func == m_vint_func)
+	{
 		maybe_checkpoint();
+		if (start_injection_if_due())
+			return;
+	}
 	resume(r);
 	resume(h);
 }
@@ -1126,6 +1263,16 @@ TIMER_CALLBACK_MEMBER(s2verify_state::watchdog)
 		return;
 	}
 	bool const synced = m_full_syncs != m_last_full_sync_count;
+	// No rendezvous at all for a long time: both systems are running without reaching any event
+	// (e.g. an injected call with bad inputs jumped into the weeds with interrupts masked).
+	m_nosync_ticks = synced ? 0 : m_nosync_ticks + 1;
+	if (m_nosync_ticks > (m_inj_active >= 0 ? 120u : m_cfg.hang_frames))
+	{
+		mismatch("HANG", util::string_format("no synchronization point for %u frames; ref PC is %s, hyb PC is %s",
+				m_nosync_ticks, m_db.describe_rom(u32(m_ctx[0].sys->maincpu().state_int(STATE_GENPCBASE)), false),
+				m_db.describe_rom(u32(m_ctx[1].sys->maincpu().state_int(STATE_GENPCBASE)), true)), {}, 0);
+		return;
+	}
 	for (auto &c : m_ctx)
 	{
 		auto &cpu = c.sys->maincpu();
@@ -1204,6 +1351,9 @@ void s2verify_state::on_frame()
 		m_ref->set_pad(p, pads[p]);
 		m_hyb->set_pad(p, pads[p]);
 	}
+	for (u32 f : m_snap_frames)
+		if (f == m_frame)
+			machine().video().save_active_screen_snapshots();
 	for (auto &pk : m_pokes)
 		if (pk.frame == m_frame)
 			for (auto &c : m_ctx)
@@ -1245,6 +1395,15 @@ void s2verify_state::on_frame()
 					return;
 				}
 		}
+		for (auto &in : m_injects)
+			if (in.done < in.count)
+			{
+				m_mismatch_kind = "NOT_REACHED";
+				m_mismatch_text = util::string_format("only %u of %u injected calls were made before the end of the scenario: %s "
+						"(raise per_frame or the end frame)", in.done, in.count, in.text);
+				finish("fail");
+				return;
+			}
 		finish("pass");
 	}
 }
@@ -1438,6 +1597,8 @@ void s2verify_state::mismatch(const std::string &kind, const std::string &text, 
 	m_out_status = 1;
 	m_mismatch_kind = kind;
 	m_mismatch_text = text;
+	if (m_inj_active >= 0)
+		m_mismatch_text += " [during an injected call: " + m_inj_desc + "]";
 	m_diffs = std::move(diffs);
 	m_total_diffs = total;
 	if (m_cfg.on_mismatch == "break" && (machine().debug_flags & DEBUG_FLAG_ENABLED))
@@ -1548,6 +1709,7 @@ void s2verify_state::write_report()
 				<< ", \"time\": " << q(m_last_good.time.as_string(9)) << ",\n  \"ref_stack\": " << strlist(m_last_good.ref_stack)
 				<< ",\n  \"hyb_stack\": " << strlist(m_last_good.hyb_stack) << "},\n";
 	}
+	o << " \"injected_calls\": " << m_inj_calls << ",\n";
 	o << " \"checkpoints\": [";
 	for (size_t i = 0; i < m_ckpts.size(); i++)
 		o << (i ? ", " : "") << util::string_format("{\"frame\": %u, \"sync\": %u, \"file\": %s}", m_ckpts[i].frame, unsigned(m_ckpts[i].sync), q(m_ckpts[i].file));
@@ -1619,6 +1781,140 @@ void s2verify_state::print_summary()
 }
 
 
+
+//-------------------------------------------------
+//  injected calls
+//-------------------------------------------------
+
+bool s2verify_state::start_injection_if_due()
+{
+	if (m_inj_active >= 0 || m_finished || m_halted)
+		return false;
+	for (int i = 0; i < int(m_injects.size()); i++)
+	{
+		auto &in = m_injects[i];
+		if (in.frame <= m_frame && in.done < in.count)
+		{
+			// snapshot both systems (stopped at the V_Int entry, identical) so each call starts from the
+			// real game state and the game continues unchanged afterwards
+			for (int s = 0; s < 2; s++)
+			{
+				auto &cpu = m_ctx[s].sys->maincpu();
+				auto &sn = m_inj_snap[s];
+				for (int r = 0; r < 15; r++)
+					sn.regs[r] = u32(cpu.state_int(M68K_D0 + r));
+				sn.regs[15] = u32(cpu.state_int(M68K_SP));
+				sn.sr = u32(cpu.state_int(M68K_SR));
+				sn.pc = u32(cpu.state_int(STATE_GENPCBASE));
+				sn.ram.assign(m_ctx[s].sys->ram(), m_ctx[s].sys->ram() + 0x8000);
+			}
+			m_inj_active = i;
+			m_inj_left = std::min(in.per_frame, in.count - in.done);
+			inject_one();
+			return true;
+		}
+	}
+	return false;
+}
+
+void s2verify_state::inject_one()
+{
+	auto &in = m_injects[m_inj_active];
+	auto const &fn = m_db.functions[in.func];
+	u32 vals[15];
+	bool set[15] = {};
+	for (auto &rs : in.regs)
+	{
+		u32 v = rs.value;
+		if (rs.kind == reg_spec::RAND)
+			v = u32(xorshift(in.rng)) & rs.mask;
+		else if (rs.kind == reg_spec::OBJ)
+		{
+			u32 const slots = std::max<u32>(1, (m_db.object_ram_end - m_db.object_ram_base) / m_db.object_size);
+			v = 0xff000000 | (m_db.object_ram_base + (u32(xorshift(in.rng)) % slots) * m_db.object_size);
+		}
+		vals[rs.reg] = v;
+		set[rs.reg] = true;
+	}
+	u8 const ccr = in.rand_ccr ? u8(xorshift(in.rng) & 0x1f) : 0;
+	std::vector<u8> fillbytes;
+	for (auto &fs : in.fills)
+		for (u32 i = 0; i < fs.len; i++)
+			fillbytes.push_back(u8(xorshift(in.rng)) & fs.mask);
+	m_inj_desc = util::string_format("%s call %u/%u (%s):", fn.name, in.done + 1, in.count, in.text);
+	for (int r = 0; r < 15; r++)
+		if (set[r])
+			m_inj_desc += util::string_format(" %s=$%08X", reg_name(r), vals[r]);
+	for (int s = 0; s < 2; s++)
+	{
+		auto &c = m_ctx[s];
+		auto &cpu = c.sys->maincpu();
+		auto &sn = m_inj_snap[s];
+		address_space &space = cpu.space(AS_PROGRAM);
+		for (int r = 0; r < 15; r++)
+			if (set[r])
+				cpu.set_state_int(M68K_D0 + r, vals[r]);
+		size_t k = 0;
+		for (auto &fs : in.fills)
+		{
+			u32 const base = (fs.reg >= 0 ? (set[fs.reg] ? vals[fs.reg] : sn.regs[fs.reg]) : fs.addr) + fs.off;
+			for (u32 i = 0; i < fs.len; i++)
+				space.write_byte((base + i) & 0xffffff, fillbytes[k++]);
+		}
+		if (in.rand_ccr)
+			cpu.set_state_int(M68K_SR, (sn.sr & 0xff00) | ccr);
+		u32 const sp = sn.regs[15] - 4;
+		space.write_dword(sp & 0xffffff, INJECT_SENTINEL);   // return address
+		cpu.set_state_int(M68K_SP, sp);
+		cpu.set_state_int(STATE_GENPCBASE, fn.start);
+		cpu.clear_boundary_skip();
+		c.at_sentinel = false;
+	}
+	m_inj_calls++;
+	resume(m_ctx[0]);
+	resume(m_ctx[1]);
+}
+
+void s2verify_state::inject_restore(bool resume_game)
+{
+	auto &in = m_injects[m_inj_active];
+	in.done++;
+	m_inj_left--;
+	for (int s = 0; s < 2; s++)
+	{
+		auto &c = m_ctx[s];
+		auto &cpu = c.sys->maincpu();
+		auto &sn = m_inj_snap[s];
+		std::copy(sn.ram.begin(), sn.ram.end(), c.sys->ram());
+		std::fill(std::begin(c.dirty), std::end(c.dirty), ~u64(0));
+		for (int r = 0; r < 15; r++)
+			cpu.set_state_int(M68K_D0 + r, sn.regs[r]);
+		cpu.set_state_int(M68K_SP, sn.regs[15]);
+		cpu.set_state_int(M68K_SR, sn.sr);
+		cpu.set_irq_gate(cpu.irq_gate_closed());   // re-evaluate interrupts for the restored SR
+		c.at_sentinel = false;
+	}
+	if (m_inj_left > 0 && in.done < in.count)
+	{
+		inject_one();
+		return;
+	}
+	// batch finished: continue the game from where it was (the V_Int entry)
+	for (int s = 0; s < 2; s++)
+	{
+		auto &cpu = m_ctx[s].sys->maincpu();
+		cpu.set_state_int(STATE_GENPCBASE, m_inj_snap[s].pc);
+		cpu.clear_boundary_skip();
+	}
+	m_inj_active = -1;
+	m_inj_desc.clear();
+	if (resume_game)
+	{
+		resume(m_ctx[0]);
+		resume(m_ctx[1]);
+	}
+}
+
 //-------------------------------------------------
 //  checkpoints: harness state serialization
 //-------------------------------------------------
@@ -1672,6 +1968,8 @@ void s2verify_state::harness_presave()
 	w.v(m_full_syncs); w.v(m_events_matched); w.v(m_frame); w.v(m_frames_seen); w.v(m_one_sided); w.v(m_last_full_sync_count);
 	w.v(m_last_idle_sync); w.v(m_last_idle_pc); w.v(m_cur_pad); w.v(m_ckpt_resume);
 	w.v(m_last_good.valid); w.v(m_last_good.ev); w.v(m_last_good.frame); w.v(m_last_good.sync);
+	for (auto &in : m_injects) { w.v(in.done); w.v(in.rng); }
+	w.v(m_inj_calls);
 	if (w.overflow)
 		osd_printf_error("s2verify: harness state does not fit the checkpoint buffer; checkpoint will not restore correctly\n");
 	m_hstate_len = w.overflow ? 0 : w.pos;
@@ -1715,6 +2013,8 @@ void s2verify_state::harness_postload()
 	r.v(m_full_syncs); r.v(m_events_matched); r.v(m_frame); r.v(m_frames_seen); r.v(m_one_sided); r.v(m_last_full_sync_count);
 	r.v(m_last_idle_sync); r.v(m_last_idle_pc); r.v(m_cur_pad); r.v(m_ckpt_resume);
 	r.v(m_last_good.valid); r.v(m_last_good.ev); r.v(m_last_good.frame); r.v(m_last_good.sync);
+	for (auto &in : m_injects) { r.v(in.done); r.v(in.rng); }
+	r.v(m_inj_calls);
 	if (r.bad)
 		osd_printf_error("s2verify: checkpoint harness state is truncated\n");
 	osd_printf_info("s2verify: resumed from checkpoint at frame %u, sync %u\n", m_frame, unsigned(m_full_syncs));

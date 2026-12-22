@@ -1,6 +1,6 @@
 # s2verify: a lockstep asm-vs-C verification harness for Sonic 2, built on MAME
 
-Status: plan only (nothing built yet). Branch: `s2verify` (local only; push URL disabled).
+Status: built and in use (see Status below). Branch: `s2verify` (local only; push URL disabled).
 Repos: `~/s2c/mame` (emulator, this branch), `~/s2c/sonic2c` (the C game plus every tool reused by it,
 §1b), `~/s2c/s2disasm` (reference, kept pristine). The C code is compiled to 68000 code and linked
 into the hybrid ROM (confirmed).
@@ -76,6 +76,13 @@ Added after the first status update:
   it after boot.
 * **Headless runs** set `SDL_VIDEODRIVER=dummy`/`SDL_AUDIODRIVER=dummy`. Without them SDL on macOS
   blanked the display even with `-video none`.
+
+* **Call injection** (`inject` scenario lines, §6): direct calls of a function in both systems with
+  random inputs, compared at the function's exit, then RAM and registers are restored. Finds bugs
+  in branches gameplay does not reach (self-test `c_calcangle_zero_inject`).
+* **Screenshots** (`at <frame> snap`) for finding out what a scenario is doing.
+* **No-progress watchdog**: HANG when there is no rendezvous at all for `hang_frames` (120 during an
+  injected call), e.g. both systems stuck in `ErrorTrap`.
 
 Still not done:
 * The `--interactive` and `--debug` paths have not been exercised with a window.
@@ -361,6 +368,18 @@ effects can be told apart from logic bugs.
   input at each FRAME and writes a `.s2v` file, so a hand-played session becomes a regression test.
 * **Speed**: `-nothrottle -video none -sound none` (plus the harness exiting on pass or fail). The
   emulated timeline does not depend on the host, so a scenario gives an identical result on every run.
+* **Call injection** (`inject <frame> <Function> count=N per_frame=K seed=S <reg>=<val|rand[:mask]|obj>
+  fill=<base>[+off]:<len>[:mask]`): at a FRAME rendezvous (both systems stopped at the `V_Int` entry,
+  identical) the harness snapshots 68k RAM and registers, sets the inputs from a deterministic per-line
+  RNG, pushes the sentinel return address $3FFFF0 (flagged in the boundary bitmap, $FFFF in both ROM
+  images) and redirects both PCs to the function (`m68000_device::clear_boundary_skip()` after setting
+  `STATE_GENPCBASE`, so the boundary hook runs for the first instruction). The function's events are
+  compared as usual; when both systems reach the sentinel the exit state is compared (a synthetic EXIT
+  event for a non-replaced function, which has no events in focused mode), RAM and registers are
+  restored, and the next call is made or the game resumes at the saved `V_Int` PC. Injection progress
+  (calls made, RNG state) is part of the checkpointed harness state, and a checkpoint taken at that
+  rendezvous re-starts the injection when replayed. A watchdog reports HANG when no rendezvous happens
+  for 120 frames during an injection (`hang_frames` otherwise).
 * **Coverage report** for each run: entry and exit counts per replaced function, and which
   instructions of the REF asm body ran (basic-block coverage from the REF PC hook). This shows whether
   a scenario actually exercised the code that was translated.
