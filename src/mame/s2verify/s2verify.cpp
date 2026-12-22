@@ -102,6 +102,7 @@ struct sysctx
 	u64 entries = 0;
 	std::vector<u32> func_entries;      // per function, entries since arming
 	bool at_sentinel = false;           // returned from an injected call
+	attotime wait_total;                // time spent stopped at rendezvous (diagnostics)
 };
 
 // 'inject' scenario directive: call a function directly in both systems with the same random inputs
@@ -204,6 +205,7 @@ private:
 	static u64 xorshift(u64 &s) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
 
 	u32 m_nosync_ticks = 0;
+	std::map<std::string, double> m_waitstats[2];
 	bool m_cstack_violation = false;
 	u32 m_cstack_violation_addr = 0, m_cstack_violation_pc = 0;
 
@@ -686,6 +688,8 @@ void s2verify_state::machine_start()
 		c.sys->maincpu().set_boundary_hook(
 				[this, i] (offs_t pc, u16 prev) { return on_boundary(i, pc, prev); },
 				c.bitmap.data(), true);
+		if (c.is_hyb && m_cfg.zero_time_c)
+			c.sys->maincpu().set_free_region(0x100000, 0x400000);
 		c.sys->set_irq_changed_callback([this] (s2v_mdsys_device &s) { irq_changed(s); });
 		c.sys->set_io_defer_callback([this, i] (s2v_mdsys_device &, int reg, u16 data, u16 mask) { return io_defer(i, reg, data, mask); });
 	}
@@ -941,6 +945,28 @@ void s2verify_state::stop(sysctx &c)
 		// cycle (the last 68000 cycle at or before t).
 		attotime t = std::max(m_ctx[0].sys->maincpu().local_time(), m_ctx[1].sys->maincpu().local_time());
 		t = std::max(t, std::max(m_ctx[0].sys->z80().local_time(), m_ctx[1].sys->z80().local_time()));
+		for (auto &cc : m_ctx)
+			if (t > cc.arrival)
+			{
+				cc.wait_total += t - cc.arrival;
+
+				if (getenv("S2V_WAITSTATS") && !cc.queue.empty())
+				{
+					auto &e = cc.queue.back();
+					m_waitstats[(&cc == &m_ctx[0] ? 0 : 1)][util::string_format("%s %s", ev_names[e.kind], func_name(e.func))] += (t - cc.arrival).as_double();
+				}
+			}
+		if (m_cfg.sync_credit && m_ctx[0].armed && m_ctx[1].armed)
+		{
+			// Give the reference back the time it lost waiting here, as free cycles.  Both systems get
+			// the same credit (code outside replaced spans must stay cycle-identical in both).
+			auto &rc = m_ctx[0].sys->maincpu();
+			u64 credit = rc.free_credit();
+			if (t > m_ctx[0].arrival)
+				credit += rc.attotime_to_clocks(t - m_ctx[0].arrival);
+			for (auto &cc : m_ctx)
+				cc.sys->maincpu().set_free_credit(credit);
+		}
 		attotime const now = machine().time();
 		m_sync_timer->adjust(t > now ? t - now : attotime::zero);
 	}
@@ -1721,6 +1747,21 @@ void s2verify_state::write_report()
 				<< ",\n  \"hyb_stack\": " << strlist(m_last_good.hyb_stack) << "},\n";
 	}
 	o << " \"injected_calls\": " << m_inj_calls << ",\n";
+	o << " \"hyb_free_cycles\": " << m_ctx[1].sys->maincpu().free_cycles() << ",\n";
+	o << " \"credit_used\": [" << m_ctx[0].sys->maincpu().credit_used() << ", " << m_ctx[1].sys->maincpu().credit_used() << "],\n";
+	o << " \"total_cycles\": [" << m_ctx[0].sys->maincpu().total_cycles() << ", " << m_ctx[1].sys->maincpu().total_cycles() << "],\n";
+	o << " \"wait_time\": [" << m_ctx[0].wait_total.as_double() << ", " << m_ctx[1].wait_total.as_double() << "],\n";
+	for (int w = 0; w < 2; w++)
+		if (!m_waitstats[w].empty())
+		{
+			std::vector<std::pair<double, std::string>> v;
+			for (auto &kv : m_waitstats[w]) v.emplace_back(kv.second, kv.first);
+			std::sort(v.rbegin(), v.rend());
+			o << " \"wait_by_event_" << w << "\": {";
+			for (size_t i = 0; i < v.size() && i < 25; i++)
+				o << (i ? ", " : "") << "\"" << v[i].second << "\": " << v[i].first;
+			o << "},\n";
+		}
 	o << " \"checkpoints\": [";
 	for (size_t i = 0; i < m_ckpts.size(); i++)
 		o << (i ? ", " : "") << util::string_format("{\"frame\": %u, \"sync\": %u, \"file\": %s}", m_ckpts[i].frame, unsigned(m_ckpts[i].sync), q(m_ckpts[i].file));
@@ -2275,6 +2316,14 @@ void s2verify_state::s2verify(machine_config &config)
 	S2V_MDSYS(config, m_ref);
 	S2V_MDSYS(config, m_hyb);
 	config.set_default_layout(layout_s2verify);
+	// Scheduling quantum (experiments: S2V_QUANTUM_HZ; 0 = MAME's default).  At every rendezvous both
+	// systems resume at the latest local time of the four CPUs, so some 68000 time is lost per sync
+	// (identically in both systems); shorter timeslices made that worse, not better.
+	double hz = 0;   // MAME's default: measured to lose the least time per rendezvous
+	if (char const *q = getenv("S2V_QUANTUM_HZ"))
+		hz = atof(q);
+	if (hz > 0)
+		config.set_maximum_quantum(attotime::from_hz(hz));
 }
 
 ROM_START( s2verify )

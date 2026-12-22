@@ -522,6 +522,8 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 	if (d.HasMember("max_frames")) cfg.max_frames = num(d["max_frames"]);
 	if (d.HasMember("deep_compare_every_frames")) cfg.deep_compare_every_frames = num(d["deep_compare_every_frames"]);
 	if (d.HasMember("hang_frames")) cfg.hang_frames = num(d["hang_frames"]);
+	if (d.HasMember("zero_time_c") && d["zero_time_c"].IsBool()) cfg.zero_time_c = d["zero_time_c"].GetBool();
+	if (d.HasMember("sync_credit") && d["sync_credit"].IsBool()) cfg.sync_credit = d["sync_credit"].GetBool();
 	if (d.HasMember("starvation_frames")) cfg.starvation_frames = num(d["starvation_frames"]);
 	if (d.HasMember("starvation_is_error") && d["starvation_is_error"].IsBool()) cfg.starvation_is_error = d["starvation_is_error"].GetBool();
 	if (d.HasMember("compare_z80") && d["compare_z80"].IsBool()) cfg.compare_z80 = d["compare_z80"].GetBool();

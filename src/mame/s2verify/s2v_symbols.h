@@ -69,6 +69,8 @@ struct run_config
 	u32 max_frames = 0;                    // 0 = unlimited (scenario 'end' also stops)
 	u32 deep_compare_every_frames = 1;
 	u32 starvation_frames = 3;
+	bool zero_time_c = true;
+	bool sync_credit = false;              // experimental: give the 68000s back the time lost at rendezvous (desyncs; see PLAN)               // the hybrid's new code (>= $100000) takes no emulated time
 	u32 hang_frames = 600;                 // one system waiting this many frames (1/60 s) for the other = HANG
 	bool starvation_is_error = false;
 	bool compare_z80 = false;              // Z80 RAM differences are hard errors (soft otherwise)

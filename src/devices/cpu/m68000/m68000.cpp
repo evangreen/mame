@@ -159,6 +159,8 @@ void m68000_device::execute_run()
 	} else
 		m_count_before_instruction_step = 0;
 
+	m_free_prev = false;   // a free instruction that straddled timeslices is not refunded
+	m_free_mark_valid = false;
 	for(;;) {
 		if(m_icount > 0 && m_inst_substate)
 			(this->*(m_handlers_p[m_inst_state]))();
@@ -166,6 +168,29 @@ void m68000_device::execute_run()
 		while(m_icount > 0) {
 			if(m_inst_state >= S_first_instruction) {
 				m_ipc = m_pc - 2;
+				if(m_free_active || m_free_credit) [[unlikely]] {
+					if(m_free_mark_valid && m_icount < m_free_mark) {
+						s32 const used = m_free_mark - m_icount;
+						if(m_free_prev) {
+							m_free_cycles += used;
+							m_icount = m_free_mark;
+						} else if(m_free_credit) {
+							s32 const give = s32(std::min<u64>(m_free_credit, u64(used)));
+							m_free_credit -= give;
+							m_credit_used += give;
+							m_icount += give;
+						}
+					}
+					offs_t const fpc = m_ipc & 0xffffff;
+					m_free_prev = m_free_active && fpc >= m_free_lo && fpc < m_free_hi;
+					if(m_free_prev) {
+						if(++m_free_run > m_free_limit)
+							m_free_prev = false;
+					} else
+						m_free_run = 0;
+					m_free_mark = m_icount;
+					m_free_mark_valid = true;
+				}
 				if(m_boundary_active) [[unlikely]] {
 					if(m_boundary_skip)
 						m_boundary_skip = false;

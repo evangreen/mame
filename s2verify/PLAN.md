@@ -90,6 +90,21 @@ Added after the first status update:
 * **No-progress watchdog**: HANG when there is no rendezvous at all for `hang_frames` (120 during an
   injected call), e.g. both systems stuck in `ErrorTrap`.
 
+* **Zero-time C** (`zero_time_c`, default on): instructions fetched from the hybrid's new code
+  (>= `$100000`) take no emulated time (`m68000_device::set_free_region`; their cycles are refunded at
+  the next instruction boundary, with a cap so a runaway loop cannot freeze the scheduler).  The C is
+  several times slower than the asm; without this the hybrid's slowness made the reference wait at
+  every rendezvous, and with 170+ functions in C the game ran at about a third of its normal logic
+  rate in the lockstep runs (scenarios no longer reached their targets).
+* **Known issue: lockstep lag.**  Even with zero-time C, each rendezvous costs both systems some time
+  (they resume at the latest local time of the four CPUs, which includes the Z80s' run-ahead and the
+  stalled CPU eating the rest of its timeslice).  With ~130 rendezvous per frame the reference runs
+  about 60% of the logic frames it runs alone (htz1_end: RunObjects 2314 vs 3710 times), so inputs
+  timed in V-blank frames drift from the original run and coverage drops.  Tried: shorter quantum
+  (worse); crediting the lost time back as free cycles (`sync_credit`, equal in both systems; desyncs
+  outside replaced spans, not yet understood).  Next options: key scenario inputs to the game's own
+  frame counter in levels, or fix the credit scheme.
+
 Still not done:
 * The `--interactive` and `--debug` paths have not been exercised with a window.
 * Deferral of 68000 YM2612 writes.
