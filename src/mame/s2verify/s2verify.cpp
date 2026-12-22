@@ -26,6 +26,7 @@
 #include "s2verify.lh"
 
 #include <algorithm>
+#include <sys/resource.h>
 #include <cstdio>
 #include <deque>
 #include <fstream>
@@ -106,8 +107,8 @@ public:
 		, m_hyb(*this, "hyb")
 		, m_pads(*this, "PAD%u", 1U)
 		, m_out_status(*this, "s2v_status")
-		, m_out_frame(*this, "s2v_frame")
-		, m_out_syncs(*this, "s2v_syncs")
+		, m_out_frame(*this, "s2v_frame%u", 0U)
+		, m_out_syncs(*this, "s2v_syncs%u", 0U)
 	{
 	}
 
@@ -121,7 +122,9 @@ private:
 	required_device<s2v_mdsys_device> m_ref;
 	required_device<s2v_mdsys_device> m_hyb;
 	required_ioport_array<2> m_pads;
-	output_finder<> m_out_status, m_out_frame, m_out_syncs;
+	output_finder<> m_out_status;
+	output_finder<8> m_out_frame, m_out_syncs;
+	template <typename T> static void set_digits(T &out, u64 v) { for (int i = 0; i < 8; i++, v /= 10) out[i] = int(v % 10); }
 
 	run_config m_cfg;
 	database m_db;
@@ -471,8 +474,18 @@ void s2verify_state::install_taps(sysctx &c)
 			[&c] (offs_t, u16 &, u16) { c.vdp_dirty = true; }));
 }
 
+static void s2v_rss(const char *where)
+{
+	if (!getenv("S2V_RSS"))
+		return;
+	struct rusage ru;
+	getrusage(RUSAGE_SELF, &ru);
+	fprintf(stderr, "s2v rss %-28s %8ld MB\n", where, long(ru.ru_maxrss / (1024 * 1024)));
+}
+
 void s2verify_state::machine_start()
 {
+	s2v_rss("machine_start begin");
 	const char *cfgpath = getenv("S2V_CONFIG");
 	if (!cfgpath || !*cfgpath)
 		fatal_config("set S2V_CONFIG to the path of a run config JSON file (see s2verify/README.md)");
@@ -481,6 +494,7 @@ void s2verify_state::machine_start()
 		fatal_config(err);
 	if (!m_db.load_syms(m_cfg.syms, err))
 		fatal_config(err);
+	s2v_rss("after load_syms");
 	if (!m_cfg.hyb.empty() && !m_db.load_hyb(m_cfg.hyb, err))
 		fatal_config(err);
 	if (!m_db.have_hyb)
@@ -556,6 +570,7 @@ void s2verify_state::machine_start()
 		c.sys->set_io_defer_callback([this, i] (s2v_mdsys_device &, int reg, u16 data, u16 mask) { return io_defer(i, reg, data, mask); });
 	}
 
+	s2v_rss("after build_maps");
 	m_hstate.assign(2 * 1024 * 1024, 0);
 	save_pointer(NAME(m_hstate.data()), m_hstate.size());
 	save_item(NAME(m_hstate_len));
@@ -580,6 +595,7 @@ void s2verify_state::machine_start()
 	machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate(&s2verify_state::print_summary, this));
 
 	m_enabled = true;
+	s2v_rss("machine_start end");
 	osd_printf_info("s2verify: mode=%s arm_at=%s functions=%u replaced=%u scenario=%s\n", m_cfg.mode, m_cfg.arm_at,
 			unsigned(m_db.functions.size()),
 			unsigned(std::count_if(m_db.functions.begin(), m_db.functions.end(), [] (auto &f) { return f.replaced; })),
@@ -588,6 +604,7 @@ void s2verify_state::machine_start()
 
 void s2verify_state::machine_reset()
 {
+	s2v_rss("machine_reset");
 	for (auto &c : m_ctx)
 	{
 		c.stack.clear();
@@ -969,7 +986,7 @@ void s2verify_state::full_sync(const event &last)
 	}
 	m_first_sync = false;
 	m_out_status = 0;
-	m_out_syncs = u32(m_full_syncs);
+	set_digits(m_out_syncs, m_full_syncs);
 	m_last_good.valid = true;
 	m_last_good.ev = last;
 	m_last_good.frame = m_frame;
@@ -1159,7 +1176,7 @@ void s2verify_state::on_frame()
 	// The arm V_Int (first sync) is frame 0.
 	if (m_frames_seen++)
 		m_frame++;
-	m_out_frame = m_frame;
+	set_digits(m_out_frame, m_frame);
 
 	u8 pads[2] = { m_cur_pad[0], m_cur_pad[1] };
 	if (m_have_scenario)

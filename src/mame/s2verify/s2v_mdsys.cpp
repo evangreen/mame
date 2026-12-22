@@ -9,6 +9,7 @@
 
 #include "speaker.h"
 
+
 DEFINE_DEVICE_TYPE(S2V_MDSYS, s2v_mdsys_device, "s2v_mdsys", "s2verify Mega Drive system")
 
 s2v_mdsys_device::s2v_mdsys_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)

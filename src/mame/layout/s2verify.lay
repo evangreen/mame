@@ -17,8 +17,19 @@ s2verify: the reference and hybrid systems side by side, with the harness status
 	<element name="label_sync">
 		<text string="syncs" align="2"><color red="0.6" green="0.6" blue="0.6"/></text>
 	</element>
-	<element name="counter" defstate="0">
-		<simplecounter maxstate="99999999" digits="8" align="1"><color red="1.0" green="1.0" blue="1.0"/></simplecounter>
+	<!-- one element per digit: a simplecounter with a large maxstate makes MAME preallocate a texture slot per
+	     state (gigabytes for 99999999), which slowed every start-up and serialized parallel runs -->
+	<element name="digit" defstate="0">
+		<text string="0" state="0"><color red="1.0" green="1.0" blue="1.0"/></text>
+		<text string="1" state="1"><color red="1.0" green="1.0" blue="1.0"/></text>
+		<text string="2" state="2"><color red="1.0" green="1.0" blue="1.0"/></text>
+		<text string="3" state="3"><color red="1.0" green="1.0" blue="1.0"/></text>
+		<text string="4" state="4"><color red="1.0" green="1.0" blue="1.0"/></text>
+		<text string="5" state="5"><color red="1.0" green="1.0" blue="1.0"/></text>
+		<text string="6" state="6"><color red="1.0" green="1.0" blue="1.0"/></text>
+		<text string="7" state="7"><color red="1.0" green="1.0" blue="1.0"/></text>
+		<text string="8" state="8"><color red="1.0" green="1.0" blue="1.0"/></text>
+		<text string="9" state="9"><color red="1.0" green="1.0" blue="1.0"/></text>
 	</element>
 	<element name="status" defstate="0">
 		<text string="IN SYNC" state="0"><color red="0.3" green="1.0" blue="0.3"/></text>
@@ -34,9 +45,23 @@ s2verify: the reference and hybrid systems side by side, with the harness status
 		<screen tag="hyb:screen"><bounds x="330" y="18" width="320" height="240"/></screen>
 		<element ref="status" name="s2v_status"><bounds x="0" y="262" width="200" height="16"/></element>
 		<element ref="label_frame"><bounds x="250" y="262" width="60" height="16"/></element>
-		<element ref="counter" name="s2v_frame"><bounds x="315" y="262" width="110" height="16"/></element>
+		<element ref="digit" name="s2v_frame7"><bounds x="315" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_frame6"><bounds x="328" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_frame5"><bounds x="341" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_frame4"><bounds x="354" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_frame3"><bounds x="367" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_frame2"><bounds x="380" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_frame1"><bounds x="393" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_frame0"><bounds x="406" y="262" width="13" height="16"/></element>
 		<element ref="label_sync"><bounds x="430" y="262" width="60" height="16"/></element>
-		<element ref="counter" name="s2v_syncs"><bounds x="495" y="262" width="110" height="16"/></element>
+		<element ref="digit" name="s2v_syncs7"><bounds x="495" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_syncs6"><bounds x="508" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_syncs5"><bounds x="521" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_syncs4"><bounds x="534" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_syncs3"><bounds x="547" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_syncs2"><bounds x="560" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_syncs1"><bounds x="573" y="262" width="13" height="16"/></element>
+		<element ref="digit" name="s2v_syncs0"><bounds x="586" y="262" width="13" height="16"/></element>
 	</view>
 	<view name="Reference only">
 		<screen tag="ref:screen"><bounds x="0" y="0" width="320" height="240"/></screen>
