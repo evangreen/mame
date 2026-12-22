@@ -204,13 +204,21 @@ bool database::load_syms(const std::string &path, std::string &err)
 			fi.end = num(f["end"]);
 			std::string k = str(f, "kind", "sub");
 			fi.kind = k == "routine" ? FK_ROUTINE : k == "object" ? FK_OBJECT : k == "interrupt" ? FK_INTERRUPT : FK_SUB;
+			fi.group_name = str(f, "group");
 			functions.push_back(fi);
 		}
 	std::sort(functions.begin(), functions.end(), [] (auto &a, auto &b) { return a.start < b.start; });
+	std::unordered_map<std::string, int> by_name;
 	for (int i = 0; i < int(functions.size()); i++)
 	{
 		func_by_start[functions[i].start] = i;
 		func_by_start_ordered[functions[i].start] = i;
+		by_name[functions[i].name] = i;
+	}
+	for (int i = 0; i < int(functions.size()); i++)
+	{
+		auto it = functions[i].group_name.empty() ? by_name.end() : by_name.find(functions[i].group_name);
+		functions[i].group = it != by_name.end() ? it->second : i;
 	}
 	if (d.HasMember("idle_points"))
 		for (auto &ip : d["idle_points"].GetArray())

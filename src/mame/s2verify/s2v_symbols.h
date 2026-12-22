@@ -24,6 +24,8 @@ struct function_info
 	u32 start = 0;
 	u32 end = 0;
 	u8 kind = FK_SUB;
+	int group = -1;             // functions of one group are alternate entries of one routine (index of the group's function)
+	std::string group_name;
 	bool replaced = false;      // replaced in the hybrid ROM (from hyb.s2v.json)
 	u32 patch_len = 6;          // bytes of the original entry overwritten by the hybrid's patch
 	bool body_reentry_ok = false; // replacement deliberately jumps back into the original body (wrappers)

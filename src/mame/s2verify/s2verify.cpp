@@ -700,8 +700,9 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 		return false;
 	int const fi = it->second;
 	// A branch back to the start of the function we are already in, at the same stack depth, is a
-	// loop back-edge (e.g. NemDecRun's 'bra.s NemDecRun'), not a new call.
-	if (!c.stack.empty() && c.stack.back().func == fi && c.stack.back().entry_sp == sp)
+	// loop back-edge (e.g. NemDecRun's 'bra.s NemDecRun'), not a new call.  The same goes for the other
+	// entry points of the same routine (functions of one group, e.g. NemDecRun / NemDecRun_Resume).
+	if (!c.stack.empty() && c.stack.back().entry_sp == sp && m_db.functions[c.stack.back().func].group == m_db.functions[fi].group)
 		return false;
 	bool const replaced = m_db.functions[fi].replaced;
 	bool const was_in_span = c.span_depth > 0;
