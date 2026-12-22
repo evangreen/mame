@@ -206,6 +206,10 @@ private:
 
 	u32 m_nosync_ticks = 0;
 	std::map<std::string, double> m_waitstats[2];
+	bool m_waitstats_on = getenv("S2V_WAITSTATS") != nullptr;
+	FILE *m_rdvlog = getenv("S2V_RDVLOG") ? fopen(getenv("S2V_RDVLOG"), "w") : nullptr;
+	int m_rdvlog_n = 0;
+	int m_last_stopper = -1;
 	bool m_cstack_violation = false;
 	u32 m_cstack_violation_addr = 0, m_cstack_violation_pc = 0;
 
@@ -266,6 +270,8 @@ private:
 	TIMER_CALLBACK_MEMBER(watchdog);
 	void full_sync(const event &last);
 	void handle_parked();
+	attotime eff_time(sysctx &c);
+	void equalize();
 	void take_irq_both(const event *last);
 	void on_frame();
 	void irq_changed(s2v_mdsys_device &sys);
@@ -928,7 +934,11 @@ void s2verify_state::stop(sysctx &c)
 	auto &cpu = c.sys->maincpu();
 	c.stopped = true;
 	c.arrival = cpu.local_time();
-	cpu.suspend(SUSPEND_REASON_HALT, true);
+	m_last_stopper = &c == &m_ctx[0] ? 0 : 1;
+	// Not eating cycles: a stopped 68000 keeps its local time, and resume() stalls it to the rendezvous
+	// time exactly.  (Eating cycles made a CPU that waited across a timeslice boundary jump to the end
+	// of the next timeslice, which cost both systems that much 68000 time at every such rendezvous.)
+	cpu.suspend(SUSPEND_REASON_HALT, false);
 	if (c.bypass)
 	{
 		halt_both();
@@ -945,28 +955,47 @@ void s2verify_state::stop(sysctx &c)
 		// cycle (the last 68000 cycle at or before t).
 		attotime t = std::max(m_ctx[0].sys->maincpu().local_time(), m_ctx[1].sys->maincpu().local_time());
 		t = std::max(t, std::max(m_ctx[0].sys->z80().local_time(), m_ctx[1].sys->z80().local_time()));
+		if (m_rdvlog && m_rdvlog_n < 400 && m_frame > 1300)
+		{
+			m_rdvlog_n++;
+			auto ev = [] (sysctx &cc, s2verify_state *self) { return cc.queue.empty() ? std::string("-") : self->event_text(cc.queue.back()); };
+			fprintf(m_rdvlog, "f%u now=%.9f Ar=%.9f Ah=%.9f r68=%.9f h68=%.9f rz=%.9f hz=%.9f t=%.9f first=%s  %s | %s\n", m_frame,
+					machine().time().as_double(), m_ctx[0].arrival.as_double(), m_ctx[1].arrival.as_double(),
+					m_ctx[0].sys->maincpu().local_time().as_double(), m_ctx[1].sys->maincpu().local_time().as_double(),
+					m_ctx[0].sys->z80().local_time().as_double(), m_ctx[1].sys->z80().local_time().as_double(), t.as_double(),
+					m_last_stopper == 0 ? "ref" : "hyb", ev(m_ctx[0], this).c_str(), ev(m_ctx[1], this).c_str());
+		}
+		if (m_waitstats_on)
+		{
+			attotime const lt[4] = { m_ctx[0].sys->maincpu().local_time(), m_ctx[1].sys->maincpu().local_time(),
+				m_ctx[0].sys->z80().local_time(), m_ctx[1].sys->z80().local_time() };
+			static char const *const nm[4] = { "ref68k", "hyb68k", "refz80", "hybz80" };
+			int det = 0;
+			for (int k = 1; k < 4; k++)
+				if (lt[k] > lt[det])
+					det = k;
+			attotime const first = std::min(m_ctx[0].arrival, m_ctx[1].arrival);
+			m_waitstats[0][std::string("det ") + nm[det]] += (t - first).as_double();
+			m_waitstats[1][std::string("det ") + nm[det]] += 1;
+			m_waitstats[0]["ahead ref68k vs arrival"] += (lt[0] - m_ctx[0].arrival).as_double();
+			m_waitstats[0]["now - ref arrival"] += (machine().time() > m_ctx[0].arrival ? (machine().time() - m_ctx[0].arrival).as_double() : 0);
+			if (m_ctx[1].arrival > m_ctx[0].arrival && !m_ctx[1].queue.empty())
+			{
+				auto &e = m_ctx[1].queue.back();
+				m_waitstats[1][util::string_format("late %s %s", ev_names[e.kind], func_name(e.func))] += (m_ctx[1].arrival - m_ctx[0].arrival).as_double();
+			}
+		}
 		for (auto &cc : m_ctx)
 			if (t > cc.arrival)
 			{
 				cc.wait_total += t - cc.arrival;
 
-				if (getenv("S2V_WAITSTATS") && !cc.queue.empty())
+				if (m_waitstats_on && !cc.queue.empty() && false)
 				{
 					auto &e = cc.queue.back();
 					m_waitstats[(&cc == &m_ctx[0] ? 0 : 1)][util::string_format("%s %s", ev_names[e.kind], func_name(e.func))] += (t - cc.arrival).as_double();
 				}
 			}
-		if (m_cfg.sync_credit && m_ctx[0].armed && m_ctx[1].armed)
-		{
-			// Give the reference back the time it lost waiting here, as free cycles.  Both systems get
-			// the same credit (code outside replaced spans must stay cycle-identical in both).
-			auto &rc = m_ctx[0].sys->maincpu();
-			u64 credit = rc.free_credit();
-			if (t > m_ctx[0].arrival)
-				credit += rc.attotime_to_clocks(t - m_ctx[0].arrival);
-			for (auto &cc : m_ctx)
-				cc.sys->maincpu().set_free_credit(credit);
-		}
 		attotime const now = machine().time();
 		m_sync_timer->adjust(t > now ? t - now : attotime::zero);
 	}
@@ -977,7 +1006,36 @@ void s2verify_state::resume(sysctx &c)
 	if (c.at_sentinel)
 		return; // returned from an injected call: wait for the other system
 	c.stopped = false;
+	equalize();
 	c.sys->maincpu().resume(SUSPEND_REASON_HALT);
+}
+
+// A 68000's effective time: its local time plus the cycles it still owes (an instruction that ran past
+// its timeslice, or a stall).
+attotime s2verify_state::eff_time(sysctx &c)
+{
+	auto &cpu = c.sys->maincpu();
+	return cpu.local_time() + cpu.clocks_to_attotime(cpu.pending_cycles());
+}
+
+// Stall both 68000s to the same cycle: the first cycle at or after max(now, both effective times).
+// Both CPUs are on the same cycle grid, so rounding up lands both on the same cycle.  Idempotent.
+void s2verify_state::equalize()
+{
+	attotime target = std::max(machine().time(), std::max(eff_time(m_ctx[0]), eff_time(m_ctx[1])));
+	for (auto &c : m_ctx)
+	{
+		auto &cpu = c.sys->maincpu();
+		attotime const e = eff_time(c);
+		if (target > e)
+		{
+			attotime const d = target - e;
+			u64 clocks = cpu.attotime_to_clocks(d);
+			if (cpu.clocks_to_attotime(clocks) < d)
+				clocks++;
+			cpu.add_stall_cycles(u32(clocks));
+		}
+	}
 }
 
 void s2verify_state::halt_both()
@@ -1593,8 +1651,9 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 	if (vr.vblank_flag != vh.vblank_flag) add("VDP", "vblank flag (time alignment)", 0, vr.vblank_flag, vh.vblank_flag);
 
 	// --- timing alignment (both 68000s must resume on the same cycle)
-	if (rc.total_cycles() != hc.total_cycles())
-		add("TIME", "68000 total cycles", 0, u32(rc.total_cycles()), u32(hc.total_cycles()));
+	equalize();
+	if (rc.total_cycles() + rc.pending_cycles() != hc.total_cycles() + hc.pending_cycles())
+		add("TIME", "68000 total cycles (incl. pending stall)", 0, u32(rc.total_cycles() + rc.pending_cycles()), u32(hc.total_cycles() + hc.pending_cycles()));
 	if (r.sys->z80().pc() != h.sys->z80().pc())
 		add("Z80", "Z80 PC", 0, r.sys->z80().pc(), h.sys->z80().pc());
 	if (r.sys->z80().total_cycles() != h.sys->z80().total_cycles())
@@ -1748,7 +1807,6 @@ void s2verify_state::write_report()
 	}
 	o << " \"injected_calls\": " << m_inj_calls << ",\n";
 	o << " \"hyb_free_cycles\": " << m_ctx[1].sys->maincpu().free_cycles() << ",\n";
-	o << " \"credit_used\": [" << m_ctx[0].sys->maincpu().credit_used() << ", " << m_ctx[1].sys->maincpu().credit_used() << "],\n";
 	o << " \"total_cycles\": [" << m_ctx[0].sys->maincpu().total_cycles() << ", " << m_ctx[1].sys->maincpu().total_cycles() << "],\n";
 	o << " \"wait_time\": [" << m_ctx[0].wait_total.as_double() << ", " << m_ctx[1].wait_total.as_double() << "],\n";
 	for (int w = 0; w < 2; w++)

@@ -84,19 +84,17 @@ public:
 	// After changing the PC (STATE_GENPCBASE) of a CPU stopped by the boundary hook: run the hook again
 	// for the new instruction when execution resumes.
 	void clear_boundary_skip() { m_boundary_skip = false; }
-	// Instructions fetched from [lo, hi) take no emulated time (their cycles are refunded at the next
-	// instruction boundary).  s2verify uses this for the hybrid ROM's C code so that its speed does
-	// not change the game's timing.  After 'limit' consecutive free instructions, time runs normally
-	// again (so a runaway loop there cannot freeze the scheduler).
+	// Instructions fetched from [lo, hi) take no emulated time: their cycles are refunded at the next
+	// instruction boundary, and they run with a cycle boost so that the end of a timeslice cannot split
+	// them (a split instruction would lose its refund).  s2verify uses this for the hybrid ROM's C code
+	// so that its speed does not change the game's timing.  After 'limit' consecutive free
+	// instructions, time runs normally again (a runaway loop there cannot freeze the scheduler).
 	void set_free_region(offs_t lo, offs_t hi, u32 limit = 30000000) { m_free_lo = lo; m_free_hi = hi; m_free_active = hi > lo; m_free_limit = limit; m_free_prev = false; m_free_run = 0; }
 	u64 free_cycles() const { return m_free_cycles; }
-	// Time credit: the next 'cycles' cycles of execution (anywhere) are free.  s2verify gives a CPU
-	// back the time it lost waiting at a rendezvous, so that the game's instruction throughput stays
-	// that of the real machine however often the two systems synchronize.
-	void add_free_credit(u64 cycles) { m_free_credit += cycles; }
-	void set_free_credit(u64 cycles) { m_free_credit = cycles; }
-	u64 free_credit() const { return m_free_credit; }
-	u64 credit_used() const { return m_credit_used; }
+	// Stall: the next 'cycles' cycles of this CPU are spent doing nothing (consumed before its next
+	// instruction).  s2verify stalls a stopped CPU up to the rendezvous time.
+	void add_stall_cycles(u32 cycles) { m_count_before_instruction_step += cycles; }
+	u32 pending_cycles() const { return m_count_before_instruction_step; }
 
 protected:
 	struct mmu_disabled : public mmu {
@@ -235,12 +233,10 @@ protected:
 
 	// Lockstep verification hook state
 	offs_t m_free_lo = 0, m_free_hi = 0;
-	bool m_free_active = false, m_free_prev = false;
-	s32 m_free_mark = 0;
+	bool m_free_active = false, m_free_prev = false, m_free_mark_valid = false;
+	s32 m_free_mark = 0, m_free_boost = 0, m_free_boost_comp = 0;
 	u32 m_free_run = 0, m_free_limit = 0;
 	u64 m_free_cycles = 0;
-	u64 m_free_credit = 0, m_credit_used = 0;
-	bool m_free_mark_valid = false;
 	boundary_hook_func m_boundary_hook;
 	const u32 *m_boundary_bitmap;
 	bool m_boundary_after_return;

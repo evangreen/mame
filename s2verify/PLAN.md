@@ -96,14 +96,20 @@ Added after the first status update:
   several times slower than the asm; without this the hybrid's slowness made the reference wait at
   every rendezvous, and with 170+ functions in C the game ran at about a third of its normal logic
   rate in the lockstep runs (scenarios no longer reached their targets).
-* **Known issue: lockstep lag.**  Even with zero-time C, each rendezvous costs both systems some time
-  (they resume at the latest local time of the four CPUs, which includes the Z80s' run-ahead and the
-  stalled CPU eating the rest of its timeslice).  With ~130 rendezvous per frame the reference runs
-  about 60% of the logic frames it runs alone (htz1_end: RunObjects 2314 vs 3710 times), so inputs
-  timed in V-blank frames drift from the original run and coverage drops.  Tried: shorter quantum
-  (worse); crediting the lost time back as free cycles (`sync_credit`, equal in both systems; desyncs
-  outside replaced spans, not yet understood).  Next options: key scenario inputs to the game's own
-  frame counter in levels, or fix the credit scheme.
+* **Rendezvous timing (fixed lockstep lag).**  MAME cuts every CPU's timeslice at the local time of a
+  CPU that stops early, and a CPU suspended with "eat cycles" jumps to the end of each timeslice it
+  waits through.  So whenever the second system arrived even one cycle after the first, the first
+  (and t) jumped a whole quantum; with ~130 rendezvous per frame the reference ran only ~60% of its
+  solo logic frames.  The hybrid often arrived late because a free (C) instruction split by the end
+  of a short timeslice lost its refund.  Now: (a) a stopped 68000 is suspended *without* eating
+  cycles and keeps its local time; (b) on resume both 68000s are stalled (`add_stall_cycles`, the
+  core's pending-cycles counter) to the same cycle, the first at or after max(now, both effective
+  times), so they continue in lockstep; the TIME check compares total + pending cycles; (c) free
+  instructions run with a 64K-cycle boost so a timeslice end cannot split them (if a suspend or timer
+  aborts the slice inside one, the boost is taken back from the scheduler's count).  Result: htz1_end
+  in the hybrid reaches the results screen like REF vs REF (RunObjects 3818; REF vs REF 3710 focused,
+  3819 strict), REF waits 2.4 s instead of 23 s.  `sync_credit` was removed.  `S2V_WAITSTATS=1` and
+  `S2V_RDVLOG=<file>` print rendezvous timing diagnostics.
 
 Still not done:
 * The `--interactive` and `--debug` paths have not been exercised with a window.

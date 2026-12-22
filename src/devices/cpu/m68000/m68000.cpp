@@ -159,8 +159,9 @@ void m68000_device::execute_run()
 	} else
 		m_count_before_instruction_step = 0;
 
-	m_free_prev = false;   // a free instruction that straddled timeslices is not refunded
+	m_free_prev = false;
 	m_free_mark_valid = false;
+	m_free_boost = 0;
 	for(;;) {
 		if(m_icount > 0 && m_inst_substate)
 			(this->*(m_handlers_p[m_inst_state]))();
@@ -168,24 +169,22 @@ void m68000_device::execute_run()
 		while(m_icount > 0) {
 			if(m_inst_state >= S_first_instruction) {
 				m_ipc = m_pc - 2;
-				if(m_free_active || m_free_credit) [[unlikely]] {
-					if(m_free_mark_valid && m_icount < m_free_mark) {
-						s32 const used = m_free_mark - m_icount;
-						if(m_free_prev) {
-							m_free_cycles += used;
-							m_icount = m_free_mark;
-						} else if(m_free_credit) {
-							s32 const give = s32(std::min<u64>(m_free_credit, u64(used)));
-							m_free_credit -= give;
-							m_credit_used += give;
-							m_icount += give;
-						}
+				bool free_insn = false;
+				if(m_free_active) [[unlikely]] {
+					// settle the previous instruction: a free one gets its cycles (and its boost) back
+					if(m_free_prev && m_free_mark_valid) {
+						s32 const target = m_free_mark;
+						if(m_icount < target + m_free_boost)
+							m_free_cycles += target + m_free_boost - m_icount;
+						m_icount = target;
 					}
+					m_free_prev = false;
+					m_free_boost = 0;
 					offs_t const fpc = m_ipc & 0xffffff;
-					m_free_prev = m_free_active && fpc >= m_free_lo && fpc < m_free_hi;
-					if(m_free_prev) {
+					free_insn = fpc >= m_free_lo && fpc < m_free_hi;
+					if(free_insn) {
 						if(++m_free_run > m_free_limit)
-							m_free_prev = false;
+							free_insn = false;
 					} else
 						m_free_run = 0;
 					m_free_mark = m_icount;
@@ -216,8 +215,21 @@ void m68000_device::execute_run()
 
 				if(debugger_enabled())
 					debugger_instruction_hook(m_ipc);
+				if(free_insn) [[unlikely]] {
+					m_free_prev = true;
+					m_free_boost = 1 << 16;
+					m_icount += m_free_boost;
+				}
 			}
 			(this->*(m_handlers_f[m_inst_state]))();
+			if(m_free_boost && m_icount <= 0) [[unlikely]] {
+				// the timeslice was aborted (suspend, timer) during a boosted free instruction: the
+				// scheduler counted the boost as stolen cycles; take it back when we return
+				m_free_boost_comp += m_free_boost;
+				m_free_boost = 0;
+				m_free_prev = false;
+				m_free_mark_valid = false;
+			}
 		}
 
 		if(m_post_run)
@@ -229,6 +241,10 @@ void m68000_device::execute_run()
 	if(m_icount < 0) {
 		m_count_before_instruction_step = -m_icount;
 		m_icount = 0;
+	}
+	if(m_free_boost_comp) [[unlikely]] {
+		m_icount -= m_free_boost_comp;
+		m_free_boost_comp = 0;
 	}
 }
 
