@@ -176,7 +176,7 @@ private:
 	u32 m_one_sided = 0;
 
 	// at_entry scenario pokes
-	struct entry_poke { int func; u32 nth; poke_t p; };
+	struct entry_poke { int func; u32 nth; poke_t p; int areg = -1; };  // areg >= 0: address = aN + p.addr at the entry
 	std::vector<entry_poke> m_entry_pokes;
 	std::vector<bool> m_entry_sync;
 	std::vector<u32> m_entry_count;
@@ -374,7 +374,7 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 		}
 		else if (tok[0] == "at_entry")
 		{
-			// at_entry <Function> [nth] poke.<b|w|l> <symbol|addr> <value>
+			// at_entry <Function> [nth] poke.<b|w|l> <symbol|addr|aN[+off]> <value>
 			if (tok.size() < 5)
 				return bad("expected: at_entry <Function> [nth] poke.<b|w|l> <symbol|addr> <value>");
 			size_t i = 2;
@@ -394,11 +394,21 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 			ep.nth = nth;
 			ep.p.frame = 0;
 			ep.p.size = tok[i] == "poke.b" ? 1 : tok[i] == "poke.w" ? 2 : 4;
-			if (!m_db.resolve(tok[i + 1], ep.p.addr))
-				return bad("unknown symbol '" + tok[i + 1] + "'");
+			std::string const &at = tok[i + 1];
+			if (at.size() >= 2 && at[0] == 'a' && at[1] >= '0' && at[1] <= '7' && (at.size() == 2 || at[2] == '+'))
+			{
+				// register-relative: aN[+offset], read from each system's CPU at the entry
+				ep.areg = at[1] - '0';
+				ep.p.addr = 0;
+				if (at.size() > 3 && !m_db.resolve(at.substr(3), ep.p.addr))
+					return bad("cannot evaluate offset '" + at.substr(3) + "'");
+			}
+			else if (!m_db.resolve(at, ep.p.addr))
+				return bad("unknown symbol '" + at + "'");
 			if (!m_db.resolve(tok[i + 2], ep.p.value))
 				return bad("cannot evaluate value '" + tok[i + 2] + "'");
-			ep.p.addr &= 0xffffff;
+			if (ep.areg < 0)
+				ep.p.addr &= 0xffffff;
 			ep.p.text = line;
 			m_entry_pokes.push_back(ep);
 		}
@@ -1238,9 +1248,12 @@ void s2verify_state::full_sync(const event &last)
 				for (auto &c : m_ctx)
 				{
 					address_space &space = c.sys->maincpu().space(AS_PROGRAM);
-					if (ep.p.size == 1) space.write_byte(ep.p.addr, ep.p.value);
-					else if (ep.p.size == 2) space.write_word(ep.p.addr, ep.p.value);
-					else space.write_dword(ep.p.addr, ep.p.value);
+					u32 addr = ep.p.addr;
+					if (ep.areg >= 0)
+						addr = (u32(c.sys->maincpu().state_int(M68K_A0 + ep.areg)) + addr) & 0xffffff;
+					if (ep.p.size == 1) space.write_byte(addr, ep.p.value);
+					else if (ep.p.size == 2) space.write_word(addr, ep.p.value);
+					else space.write_dword(addr, ep.p.value);
 				}
 	}
 
