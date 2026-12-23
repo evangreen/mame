@@ -81,6 +81,7 @@ struct sysctx
 	s2v_mdsys_device *sys = nullptr;
 	const char *name = "";
 	bool is_hyb = false;
+	u16 last_vdp_status = 0;            // the last value the 68000 read from the VDP status port
 	std::vector<u8> flags;              // per word address
 	std::vector<u32> bitmap;            // 1 bit per word address, for the 68000 hook
 	std::vector<frame_t> stack;
@@ -611,6 +612,8 @@ void s2verify_state::install_taps(sysctx &c)
 			}));
 	c.taps.push_back(space.install_write_tap(0xd00000, 0xd0001f, "s2v_vdp2",
 			[&c] (offs_t, u16 &, u16) { c.vdp_dirty = true; }));
+	c.taps.push_back(space.install_read_tap(0xc00004, 0xc00007, "s2v_vdp_status",
+			[&c] (offs_t, u16 &data, u16) { c.last_vdp_status = data; }));
 	if (idx == 1)
 	{
 		// Polling a status register (VDP status, H/V counter, Z80 bus grant) from the hybrid's free C
@@ -1571,6 +1574,10 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 			if (BIT(mask, i))
 			{
 				u32 a = u32(rc.state_int(M68K_D0 + i)), b = u32(hc.state_int(M68K_D0 + i));
+				// A register holding the VDP status each system last read, differing only in its timing
+				// bits (DMA busy, H/V blank, FIFO): the hybrid's free code reads it at another moment.
+				if (a != b && (a >> 16) == (b >> 16) && u16(a) == r.last_vdp_status && u16(b) == h.last_vdp_status && !((a ^ b) & ~0x030eU))
+					continue;
 				if (a != b)
 					add("REG", reg_name(i), i, a, b);
 			}
