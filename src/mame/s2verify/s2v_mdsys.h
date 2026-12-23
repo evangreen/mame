@@ -111,6 +111,7 @@ private:
 	void write_z80_ram(offs_t offset, u16 data, u16 mem_mask);
 	u16 check_z80_bus(offs_t offset, u16 mem_mask);
 	void req_z80_bus(offs_t offset, u16 data, u16 mem_mask);
+	void vdp_write(offs_t offset, u16 data, u16 mem_mask);
 	void req_z80_reset(offs_t offset, u16 data, u16 mem_mask);
 	u8 ym_read(offs_t offset);
 	void ym_write(offs_t offset, u8 data);

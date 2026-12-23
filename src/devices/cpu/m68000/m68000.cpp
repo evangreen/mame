@@ -182,7 +182,10 @@ void m68000_device::execute_run()
 					m_free_boost = 0;
 					offs_t const fpc = m_ipc & 0xffffff;
 					free_insn = fpc >= m_free_lo && fpc < m_free_hi;
-					if(free_insn) {
+					if(free_insn && m_free_charge) {
+						m_free_charge--;
+						free_insn = false;
+					} else if(free_insn) {
 						if(++m_free_run > m_free_limit)
 							free_insn = false;
 					} else

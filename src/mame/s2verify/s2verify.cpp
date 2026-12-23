@@ -244,6 +244,7 @@ private:
 	u8 m_cur_pad[2] = {0, 0};
 	std::ofstream m_record;
 	std::vector<std::string> m_soft_warnings;
+	u32 m_hint_warned_frame = ~0u;
 
 	// result
 	std::string m_status = "running";
@@ -610,6 +611,14 @@ void s2verify_state::install_taps(sysctx &c)
 			}));
 	c.taps.push_back(space.install_write_tap(0xd00000, 0xd0001f, "s2v_vdp2",
 			[&c] (offs_t, u16 &, u16) { c.vdp_dirty = true; }));
+	if (idx == 1)
+	{
+		// Polling a status register (VDP status, H/V counter, Z80 bus grant) from the hybrid's free C
+		// code: charge the next few instructions so that emulated time passes while it waits.
+		auto charge = [&c] (offs_t, u16 &, u16) { c.sys->maincpu().charge_next(24); };
+		c.taps.push_back(space.install_read_tap(0xc00004, 0xc0000f, "s2v_poll_vdp", charge));
+		c.taps.push_back(space.install_read_tap(0xa11100, 0xa11101, "s2v_poll_z80", charge));
+	}
 }
 
 static void s2v_rss(const char *where)
@@ -1066,7 +1075,7 @@ void s2verify_state::halt_both()
 std::string s2verify_state::event_text(const event &e) const
 {
 	if (e.kind == EV_IO)
-		return util::string_format("IOSYNC write %s = %04X (in %s)", e.pc ? "Z80 reset ($A11200)" : "Z80 bus request ($A11100)", e.sp, func_name(e.func));
+		return util::string_format("IOSYNC write %s = %04X (in %s)", e.pc == 2 ? "VDP register" : e.pc ? "Z80 reset ($A11200)" : "Z80 bus request ($A11100)", e.sp, func_name(e.func));
 	std::string s = util::string_format("%s %s", ev_names[e.kind], func_name(e.func));
 	if (e.abnormal)
 		s += " (unwound)";
@@ -1348,7 +1357,7 @@ bool s2verify_state::io_defer(int idx, int reg, u16 data, u16 mem_mask)
 	// cycle.  Applying it immediately is not slice-invariant: MAME's Z80 eats whole timeslices while the
 	// bus is requested, and the two systems see different timeslice boundaries, which over a few
 	// hundred frames shifts one Z80 by a cycle.  (Found with REF vs REF in focused mode.)
-	queue_event(c, EV_IO, c.stack.empty() ? -1 : c.stack.back().func, reg, data & (mem_mask == 0x00ff ? 0x00ff : 0xff00));
+	queue_event(c, EV_IO, c.stack.empty() ? -1 : c.stack.back().func, reg, reg == 2 ? data : data & (mem_mask == 0x00ff ? 0x00ff : 0xff00));
 	stop(c);
 	return true;
 }
@@ -1542,10 +1551,11 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 		bool in_replaced = false;
 		for (auto &fr : c.stack)
 		{
+			// (the interrupt handler may itself be replaced: what matters is that it interrupted replaced code)
+			if (in_replaced && m_db.functions[fr.func].kind == FK_INTERRUPT)
+				return true;
 			if (fr.replaced)
 				in_replaced = true;
-			else if (in_replaced && m_db.functions[fr.func].kind == FK_INTERRUPT)
-				return true;
 		}
 		return false;
 	};
@@ -1659,8 +1669,20 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 	if (vr.vram_fill_pending != vh.vram_fill_pending) add("VDP", "VRAM fill pending", 0, vr.vram_fill_pending, vh.vram_fill_pending);
 	if (vr.irq6_pending != vh.irq6_pending) add("VDP", "vertical interrupt pending", 0, vr.irq6_pending, vh.irq6_pending);
 	if (vr.irq4_pending != vh.irq4_pending) add("VDP", "horizontal interrupt pending", 0, vr.irq4_pending, vh.irq4_pending);
-	if (vr.irq4counter != vh.irq4counter) add("VDP", "H-int counter", 0, vr.irq4counter, vh.irq4counter);
-	if (vr.scanline_counter != vh.scanline_counter) add("VDP", "scanline (time alignment)", 0, vr.scanline_counter, vh.scanline_counter);
+	// The H-int line counter runs from the moment register 10 is written.  Replaced (C) code takes no
+	// emulated time, so its register writes land earlier in the interval between two syncs than the
+	// original's: the counter's phase can differ until the next vertical blank reloads it.  That is a
+	// soft warning; an H-int actually taken at another time shows up as an event or state mismatch.
+	if (vr.irq4counter != vh.irq4counter || vr.scanline_counter != vh.scanline_counter)
+	{
+		if (m_soft_warnings.size() < 50 && m_frame != m_hint_warned_frame)
+		{
+			m_hint_warned_frame = m_frame;
+			m_soft_warnings.push_back(util::string_format("frame %u: VDP H-int counter / line counter phase differs (ref %u/%u, hyb %u/%u) at %s",
+					m_frame, unsigned(vr.irq4counter), unsigned(vr.scanline_counter), unsigned(vh.irq4counter), unsigned(vh.scanline_counter),
+					event_text(last)));
+		}
+	}
 	if (vr.vblank_flag != vh.vblank_flag) add("VDP", "vblank flag (time alignment)", 0, vr.vblank_flag, vh.vblank_flag);
 
 	// --- timing alignment (both 68000s must resume on the same cycle)

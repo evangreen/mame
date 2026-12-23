@@ -107,8 +107,28 @@ void s2v_mdsys_device::apply_pending_io()
 	m_pending_io_valid = false;
 	if (m_pending_io_reg == 0)
 		do_req_z80_bus(m_pending_io_data, m_pending_io_mask);
-	else
+	else if (m_pending_io_reg == 1)
 		do_req_z80_reset(m_pending_io_data, m_pending_io_mask);
+	else
+		m_vdp->vdp_w(2, m_pending_io_data, m_pending_io_mask);
+}
+
+// VDP register writes ($8rvv to the control port) are held and applied in both systems at the same
+// instant, like the Z80 bus writes: several take effect at a frame or line boundary (interlace mode,
+// 240-line mode, the H-int counter, interrupt enables), and the hybrid's C code reaches its writes
+// earlier in emulated time than the original does.
+void s2v_mdsys_device::vdp_write(offs_t offset, u16 data, u16 mem_mask)
+{
+	if ((offset & ~1) == 2 && mem_mask == 0xffff && (data & 0xc000) == 0x8000 && m_io_defer && !machine().side_effects_disabled()
+		&& !m_vdp->get_verify_state().command_pending && m_io_defer(*this, 2, data, mem_mask))
+	{
+		m_pending_io_valid = true;
+		m_pending_io_reg = 2;
+		m_pending_io_data = data;
+		m_pending_io_mask = mem_mask;
+		return;
+	}
+	m_vdp->vdp_w(offset, data, mem_mask);
 }
 
 void s2v_mdsys_device::req_z80_bus(offs_t offset, u16 data, u16 mem_mask)
@@ -250,8 +270,8 @@ void s2v_mdsys_device::m68k_map(address_map &map)
 	map(0xa11100, 0xa11101).rw(FUNC(s2v_mdsys_device::check_z80_bus), FUNC(s2v_mdsys_device::req_z80_bus));
 	map(0xa11200, 0xa11201).w(FUNC(s2v_mdsys_device::req_z80_reset));
 
-	map(0xc00000, 0xc0001f).rw(m_vdp, FUNC(sega315_5313_device::vdp_r), FUNC(sega315_5313_device::vdp_w));
-	map(0xd00000, 0xd0001f).rw(m_vdp, FUNC(sega315_5313_device::vdp_r), FUNC(sega315_5313_device::vdp_w));
+	map(0xc00000, 0xc0001f).r(m_vdp, FUNC(sega315_5313_device::vdp_r)).w(FUNC(s2v_mdsys_device::vdp_write));
+	map(0xd00000, 0xd0001f).r(m_vdp, FUNC(sega315_5313_device::vdp_r)).w(FUNC(s2v_mdsys_device::vdp_write));
 	map(0xe00000, 0xe0ffff).ram().mirror(0x1f0000).share(m_ram);
 }
 
