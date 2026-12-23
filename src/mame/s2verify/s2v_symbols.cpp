@@ -4,6 +4,7 @@
     s2verify: symbol database, contracts and run configuration (JSON side files).
 */
 
+#include <map>
 #include "emu.h"
 #include "s2v_symbols.h"
 
@@ -215,10 +216,19 @@ bool database::load_syms(const std::string &path, std::string &err)
 		func_by_start_ordered[functions[i].start] = i;
 		by_name[functions[i].name] = i;
 	}
+	// A group is named after one of its functions, or (a routine whose entries are all local labels,
+	// e.g. Obj18_ShortVertical.normal / .reversed) after a label that is no function: the functions
+	// naming the same group share the first one's index either way.
+	std::map<std::string, int> group_first;
 	for (int i = 0; i < int(functions.size()); i++)
 	{
 		auto it = functions[i].group_name.empty() ? by_name.end() : by_name.find(functions[i].group_name);
-		functions[i].group = it != by_name.end() ? it->second : i;
+		if (it != by_name.end())
+			functions[i].group = it->second;
+		else if (!functions[i].group_name.empty())
+			functions[i].group = group_first.emplace(functions[i].group_name, i).first->second;
+		else
+			functions[i].group = i;
 	}
 	if (d.HasMember("idle_points"))
 		for (auto &ip : d["idle_points"].GetArray())
