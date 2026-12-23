@@ -176,16 +176,14 @@ void m68000_device::execute_run()
 						s32 const target = m_free_mark;
 						if(m_icount < target + m_free_boost)
 							m_free_cycles += target + m_free_boost - m_icount;
-						m_icount = target;
+						m_icount = target - s32(m_free_extra);
 					}
+					m_free_extra = 0;
 					m_free_prev = false;
 					m_free_boost = 0;
 					offs_t const fpc = m_ipc & 0xffffff;
 					free_insn = fpc >= m_free_lo && fpc < m_free_hi;
-					if(free_insn && m_free_charge) {
-						m_free_charge--;
-						free_insn = false;
-					} else if(free_insn) {
+					if(free_insn) {
 						if(++m_free_run > m_free_limit)
 							free_insn = false;
 					} else

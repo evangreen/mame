@@ -614,8 +614,8 @@ void s2verify_state::install_taps(sysctx &c)
 	if (idx == 1)
 	{
 		// Polling a status register (VDP status, H/V counter, Z80 bus grant) from the hybrid's free C
-		// code: charge the next few instructions so that emulated time passes while it waits.
-		auto charge = [&c] (offs_t, u16 &, u16) { c.sys->maincpu().charge_next(24); };
+		// code: charge the reading instruction a poll iteration's cycles so that emulated time passes.
+		auto charge = [&c] (offs_t, u16 &, u16) { c.sys->maincpu().charge_cycles(28); };
 		c.taps.push_back(space.install_read_tap(0xc00004, 0xc0000f, "s2v_poll_vdp", charge));
 		c.taps.push_back(space.install_read_tap(0xa11100, 0xa11101, "s2v_poll_z80", charge));
 	}

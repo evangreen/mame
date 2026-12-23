@@ -91,9 +91,10 @@ public:
 	// instructions, time runs normally again (a runaway loop there cannot freeze the scheduler).
 	void set_free_region(offs_t lo, offs_t hi, u32 limit = 30000000) { m_free_lo = lo; m_free_hi = hi; m_free_active = hi > lo; m_free_limit = limit; m_free_prev = false; m_free_run = 0; }
 	u64 free_cycles() const { return m_free_cycles; }
-	// The next 'n' instructions of the free region are charged normally (a polling loop in free code
-	// reading a hardware status register must let time pass, or it would spin until the free limit).
-	void charge_next(u32 n) { m_free_charge = n; }
+	// Charge the current instruction 'n' cycles if it is a free one (a polling loop in free code reading
+	// a hardware status register must let time pass, or it would spin until the free limit).  A fixed
+	// cost, not the instructions' own: free code's shape (compiler, flags build) must not move the timing.
+	void charge_cycles(u32 n) { m_free_extra = n; }
 	// Stall: the next 'cycles' cycles of this CPU are spent doing nothing (consumed before its next
 	// instruction).  s2verify stalls a stopped CPU up to the rendezvous time.
 	void add_stall_cycles(u32 cycles) { m_count_before_instruction_step += cycles; }
@@ -238,7 +239,7 @@ protected:
 	offs_t m_free_lo = 0, m_free_hi = 0;
 	bool m_free_active = false, m_free_prev = false, m_free_mark_valid = false;
 	s32 m_free_mark = 0, m_free_boost = 0, m_free_boost_comp = 0;
-	u32 m_free_run = 0, m_free_limit = 0, m_free_charge = 0;
+	u32 m_free_run = 0, m_free_limit = 0, m_free_extra = 0;
 	u64 m_free_cycles = 0;
 	boundary_hook_func m_boundary_hook;
 	const u32 *m_boundary_bitmap;
