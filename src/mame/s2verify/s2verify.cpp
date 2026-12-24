@@ -43,9 +43,9 @@ enum : u8 { F_START = 1, F_IDLE = 2, F_BODY = 4, F_COVER = 8, F_SENTINEL = 16 };
 // Return address used for injected calls: an unused, never-executed ROM word in both images.
 constexpr u32 INJECT_SENTINEL = 0x3FFFF0;
 constexpr unsigned INJECT_BOUNDARY_STEP_LIMIT = 256;
-enum : u8 { EV_ENTRY = 0, EV_EXIT, EV_IDLE, EV_IO, EV_INJECT_BOUNDARY };
+enum : u8 { EV_ENTRY = 0, EV_EXIT, EV_IDLE, EV_IO, EV_INJECT_BOUNDARY, EV_TRAP_ENTRY };
 
-const char *const ev_names[] = { "ENTRY", "EXIT", "IDLE", "IOSYNC", "INJECT_BOUNDARY" };
+const char *const ev_names[] = { "ENTRY", "EXIT", "IDLE", "IOSYNC", "INJECT_BOUNDARY", "TRAP_ENTRY" };
 
 struct event
 {
@@ -215,6 +215,27 @@ private:
 	void inject_restore(bool resume_game);
 	static u64 xorshift(u64 &s) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
 
+	// Terminal ErrorTrap fixture. Only the trap path is observed at instruction granularity.
+	enum trap_phase : u8 { TRAP_PENDING, TRAP_ENTER, TRAP_RUN, TRAP_DONE };
+	trap_phase m_trap_phase = TRAP_PENDING;
+	int m_trap_func = -1;
+	u32 m_trap_frame = 0, m_trap_pc = 0, m_trap_sp = 0, m_trap_wrapper_end = 0;
+	emu_timer *m_trap_timer = nullptr;
+	struct trap_probe
+	{
+		u32 steps = 0, loops = 0, loop_pc = 0, z80_r = 0, z80_pc = 0;
+		u64 z80_cycles = 0, z80_elapsed = 0;
+		attotime last_loop;
+	} m_trap[2];
+	std::string m_trap_error;
+	static constexpr u16 TRAP_OP = 0x4e40, TRAP_SR = 0x2715;
+	static constexpr u32 TRAP_VECTOR = 32 * 4;
+	bool start_trap_if_due();
+	bool trap_boundary(int idx, u32 pc, u16 prev_op, u32 sp);
+	bool trap_error(const std::string &text);
+	void compare_trap_entry();
+	TIMER_CALLBACK_MEMBER(finish_trap);
+
 	u32 m_nosync_ticks = 0;
 	std::map<std::string, double> m_waitstats[2];
 	bool m_waitstats_on = getenv("S2V_WAITSTATS") != nullptr;
@@ -286,6 +307,7 @@ private:
 	void equalize();
 	void take_irq_both(const event *last);
 	void on_frame();
+	void finish_scenario();
 	void irq_changed(s2v_mdsys_device &sys);
 	bool io_defer(int idx, int reg, u16 data, u16 mem_mask);
 
@@ -507,6 +529,22 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 			in.text = line;
 			m_injects.push_back(in);
 		}
+		else if (tok[0] == "error_trap")
+		{
+			if (m_trap_func >= 0)
+				return bad("only one terminal error_trap is allowed");
+			if (tok.size() != 2 || tok[1].find_first_not_of("0123456789") != std::string::npos)
+				return bad("expected: error_trap <frame>");
+			auto const frame = strtoull(tok[1].c_str(), nullptr, 10);
+			if (frame > 0xffffffffU)
+				return bad("error_trap frame out of range");
+			m_trap_frame = u32(frame);
+			for (int i = 0; i < int(m_db.functions.size()); i++)
+				if (m_db.functions[i].name == "ErrorTrap" && m_db.functions[i].replaced)
+					m_trap_func = i;
+			if (m_trap_func < 0)
+				return bad("error_trap requires a hybrid replacement for ErrorTrap");
+		}
 		else if (tok[0] == "expect_reached")
 		{
 			for (size_t i = 1; i < tok.size(); i++)
@@ -681,6 +719,18 @@ void s2verify_state::machine_start()
 	for (auto &ep : m_entry_pokes)
 		m_entry_sync[ep.func] = true;
 	m_profiling = !m_cfg.profile.empty();
+	if (m_trap_func >= 0)
+	{
+		if (m_profiling || !m_injects.empty())
+			fatal_config("error_trap cannot be combined with profiling or inject");
+		auto const &fn = m_db.functions[m_trap_func];
+		for (auto const &[addr, name] : m_db.hyb_symbols)
+			if (name == fn.impl_name + ".ret")
+				m_trap_wrapper_end = addr;
+		if (fn.impl_addr < m_db.new_code_start || m_trap_wrapper_end <= fn.impl_addr || m_trap_wrapper_end >= m_db.new_code_end)
+			fatal_config("error_trap requires an ErrorTrap C wrapper with a .ret label");
+		m_inj_bitmap.assign(0x800000 / 32, ~0U);
+	}
 	if (std::any_of(m_injects.begin(), m_injects.end(), [] (const inject_t &in) { return in.until >= 0; }))
 	{
 		if (m_profiling || !m_db.new_code_end)
@@ -759,6 +809,8 @@ void s2verify_state::machine_start()
 
 	m_sync_timer = timer_alloc(FUNC(s2verify_state::process), this);
 	m_watch_timer = timer_alloc(FUNC(s2verify_state::watchdog), this);
+	if (m_trap_func >= 0)
+		m_trap_timer = timer_alloc(FUNC(s2verify_state::finish_trap), this);
 
 	if (!m_cfg.record.empty())
 	{
@@ -955,6 +1007,8 @@ bool s2verify_state::on_boundary(int idx, offs_t pc, u16 prev_op)
 	u8 const f = c.flags[pc >> 1];
 	auto &cpu = c.sys->maincpu();
 	u32 const sp = u32(cpu.state_int(M68K_SP));
+	if (m_trap_phase == TRAP_ENTER || m_trap_phase == TRAP_RUN)
+		return trap_boundary(idx, pc, prev_op, sp);
 	bool want_stop = false;
 
 	if (m_inj_active >= 0 && m_injects[m_inj_active].until >= 0)
@@ -1157,10 +1211,15 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 	sysctx &r = m_ctx[0], &h = m_ctx[1];
 	if (m_finished)
 		return;
+	if (param == 2)
+	{
+		mismatch("ERROR_TRAP", m_trap_error, {}, 0);
+		return;
+	}
 	if (param == 1)
 	{
 		// continuing after loading a checkpoint that was taken just before resuming at a frame sync
-		if (start_injection_if_due())
+		if (start_trap_if_due() || start_injection_if_due())
 			return;
 		resume(r);
 		resume(h);
@@ -1179,6 +1238,11 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 	}
 	if (m_halted || !r.stopped || !h.stopped)
 		return;
+	if (m_trap_phase == TRAP_ENTER)
+	{
+		compare_trap_entry();
+		return;
+	}
 	if (m_parked)
 	{
 		handle_parked();
@@ -1370,7 +1434,7 @@ void s2verify_state::full_sync(const event &last)
 	if (last.kind == EV_ENTRY && last.func == m_vint_func)
 	{
 		maybe_checkpoint();
-		if (start_injection_if_due())
+		if (start_trap_if_due() || start_injection_if_due())
 			return;
 	}
 	resume(r);
@@ -1422,6 +1486,8 @@ bool s2verify_state::io_defer(int idx, int reg, u16 data, u16 mem_mask)
 	(void)cpu;
 	if (!m_enabled || m_halted || m_finished || !c.armed)
 		return false;
+	if (m_trap_phase == TRAP_ENTER || m_trap_phase == TRAP_RUN)
+		return trap_error(util::string_format("%s attempted synchronized I/O during ErrorTrap", c.name));
 	// Always (once armed) hold the write and rendezvous on it, so both Z80s stop and start on the same
 	// cycle.  Applying it immediately is not slice-invariant: MAME's Z80 eats whole timeslices while the
 	// bus is requested, and the two systems see different timeslice boundaries, which over a few
@@ -1442,8 +1508,8 @@ void s2verify_state::irq_changed(s2v_mdsys_device &)
 
 TIMER_CALLBACK_MEMBER(s2verify_state::watchdog)
 {
-	if (m_finished || m_halted || !m_enabled)
-		return;
+	if (m_finished || m_halted || !m_enabled || m_trap_phase == TRAP_ENTER || m_trap_phase == TRAP_RUN)
+		return; // ErrorTrap has its own bounded entry and execution checks.
 	if (m_parked)
 	{
 		if (++m_parked_checks > m_cfg.starvation_frames * 2)
@@ -1571,30 +1637,36 @@ void s2verify_state::on_frame()
 	}
 
 	if ((m_end_frame && m_frame >= m_end_frame) || (m_cfg.max_frames && m_frame >= m_cfg.max_frames))
+		finish_scenario();
+}
+
+void s2verify_state::finish_scenario()
+{
+	auto not_reached = [this] (const std::string &why) {
+		m_mismatch_kind = "NOT_REACHED";
+		m_mismatch_text = why;
+		finish("fail");
+	};
+	if (m_trap_func >= 0 && m_trap_phase != TRAP_DONE)
 	{
-		// expectations
-		for (auto &n : m_expect_reached)
-		{
-			for (int i = 0; i < int(m_db.functions.size()); i++)
-				if (m_db.functions[i].name == n && !m_ctx[0].func_entries[i])
-				{
-					m_mismatch_kind = "NOT_REACHED";
-					m_mismatch_text = "expect_reached: " + n + " was never entered after arming";
-					finish("fail");
-					return;
-				}
-		}
-		for (auto &in : m_injects)
-			if (in.done < in.count)
+		not_reached("scenario ended before verifying ErrorTrap");
+		return;
+	}
+	for (auto &n : m_expect_reached)
+		for (int i = 0; i < int(m_db.functions.size()); i++)
+			if (m_db.functions[i].name == n && !m_ctx[0].func_entries[i])
 			{
-				m_mismatch_kind = "NOT_REACHED";
-				m_mismatch_text = util::string_format("only %u of %u injected calls were made before the end of the scenario: %s "
-						"(raise per_frame or the end frame)", in.done, in.count, in.text);
-				finish("fail");
+				not_reached("expect_reached: " + n + " was never entered after arming");
 				return;
 			}
-		finish("pass");
-	}
+	for (auto &in : m_injects)
+		if (in.done < in.count)
+		{
+			not_reached(util::string_format("only %u of %u injected calls were made before the end of the scenario: %s "
+					"(raise per_frame or the end frame)", in.done, in.count, in.text));
+			return;
+		}
+	finish("pass");
 }
 
 //-------------------------------------------------
@@ -1928,6 +2000,16 @@ void s2verify_state::write_report()
 			first_boundary = false;
 		}
 	o << "],\n";
+	if (m_trap_func >= 0)
+	{
+		o << " \"error_trap\": {\"frame\": " << m_trap_frame << ", \"vector\": 32"
+		  << ", \"entry_matched\": " << (m_trap_phase >= TRAP_RUN ? "true" : "false")
+		  << ", \"verified\": " << (m_trap_phase == TRAP_DONE ? "true" : "false");
+		for (int i = 0; i < 2; i++)
+			o << ", " << q(m_ctx[i].name) << ": {\"loop_pc\": " << q(util::string_format("0x%06X", m_trap[i].loop_pc))
+			  << ", \"iterations\": " << m_trap[i].loops << ", \"z80_cycles\": " << m_trap[i].z80_elapsed << "}";
+		o << "},\n";
+	}
 	o << " \"hyb_free_cycles\": " << m_ctx[1].sys->maincpu().free_cycles() << ",\n";
 	o << " \"total_cycles\": [" << m_ctx[0].sys->maincpu().total_cycles() << ", " << m_ctx[1].sys->maincpu().total_cycles() << "],\n";
 	o << " \"wait_time\": [" << m_ctx[0].wait_total.as_double() << ", " << m_ctx[1].wait_total.as_double() << "],\n";
@@ -2013,6 +2095,189 @@ void s2verify_state::print_summary()
 }
 
 
+
+//-------------------------------------------------
+//  terminal ErrorTrap fixture
+//-------------------------------------------------
+
+bool s2verify_state::start_trap_if_due()
+{
+	if (m_trap_func < 0 || m_trap_phase != TRAP_PENDING || m_frame != m_trap_frame)
+		return false;
+	m_trap_sp = u32(m_ref->maincpu().state_int(M68K_SP));
+	m_trap_pc = (m_trap_sp - 8) & 0xffffff;
+	if ((m_trap_pc & 1) || m_trap_pc < 0xff0000 || (m_trap_sp & 0xffffff) < 0xff0008)
+	{
+		mismatch("ERROR_TRAP", "the fixture needs a valid reference game stack at V_Int", {}, 0);
+		return true;
+	}
+	m_trap_phase = TRAP_ENTER;
+	for (int i = 0; i < 2; i++)
+	{
+		auto &c = m_ctx[i];
+		auto &cpu = c.sys->maincpu();
+		if (!(cpu.state_int(M68K_SR) & 0x2000))
+		{
+			mismatch("ERROR_TRAP", "V_Int was not entered in supervisor mode", {}, 0);
+			return true;
+		}
+		// V_Int may have interrupted translated C on its private stack. Give each CPU the
+		// same supervisor SP in game RAM; this terminal fixture never resumes the game.
+		// The TRAP itself must push SR and PC and read vector 32.
+		cpu.space(AS_PROGRAM).write_word(m_trap_pc, TRAP_OP);
+		cpu.set_state_int(M68K_SP, m_trap_sp);
+		cpu.set_state_int(M68K_SR, TRAP_SR);
+		cpu.set_irq_gate(true);
+		cpu.set_state_int(STATE_GENPCBASE, m_trap_pc);
+		set_boundary_map(i, true);
+		trace_note(i, "# execute TRAP #0 from game stack scratch");
+	}
+	m_trap_timer->adjust(attotime::from_usec(2000)); // deadline for exception entry, not a success condition
+	resume(m_ctx[0]);
+	resume(m_ctx[1]);
+	return true;
+}
+
+bool s2verify_state::trap_error(const std::string &text)
+{
+	// Hooks can run inside an instruction or a timeslice; report in timer context.
+	m_trap_error = text;
+	halt_both();
+	m_sync_timer->adjust(attotime::zero, 2);
+	return true;
+}
+
+bool s2verify_state::trap_boundary(int idx, u32 pc, u16 prev_op, u32 sp)
+{
+	auto &c = m_ctx[idx];
+	auto &p = m_trap[idx];
+	auto const &fn = m_db.functions[m_trap_func];
+	unsigned const step = p.steps++;
+	if (m_trap_phase == TRAP_ENTER)
+	{
+		if (!step && pc == m_trap_pc)
+			return false;
+		if (step == 1 && pc == fn.start && prev_op == TRAP_OP && sp == m_trap_sp - 6)
+		{
+			stop(c);
+			return true;
+		}
+		return trap_error(util::string_format("%s did not enter ErrorTrap from TRAP #0: PC $%06X, previous opcode $%04X, SP $%08X",
+				c.name, pc, prev_op, sp));
+	}
+
+	if (!idx)
+	{
+		// The stopped-in-front-of instruction (the first NOP) executes before the next hook.
+		static constexpr u16 op[] = { 0x4e71, 0x4e71, 0x60fa };
+		if (pc != fn.start + 2 * ((step + 1) % 3) || prev_op != op[step % 3] || sp != m_trap_sp - 6)
+			return trap_error(util::string_format("ref escaped its ErrorTrap loop at PC $%06X (previous opcode $%04X)", pc, prev_op));
+		c.coverage[fn.start + 2 * (step % 3)]++;
+		if (pc != fn.start)
+			return false;
+	}
+	else if (!p.loop_pc)
+	{
+		// The normal patched entry must jump to its wrapper. Follow only that wrapper's
+		// prologue, and identify ErrorTrap_c by its actual JSR from the wrapper into C.
+		if (!step && (pc != fn.impl_addr || prev_op != 0x4ef9))
+			return trap_error(util::string_format("hyb ErrorTrap did not jump to its C wrapper: PC $%06X", pc));
+		if (step < 32 && pc >= fn.impl_addr && pc < m_trap_wrapper_end)
+			return false;
+		if (step < 32 && prev_op == 0x4eb9 && pc >= m_db.new_code_start && pc < fn.impl_addr)
+		{
+			p.loop_pc = pc;
+			return false;
+		}
+		return trap_error(util::string_format("hyb ErrorTrap escaped or stalled in its wrapper at PC $%06X", pc));
+	}
+	else if (pc != p.loop_pc || prev_op != 0x60fe)
+		return trap_error(util::string_format("hyb escaped its ErrorTrap C loop at PC $%06X (previous opcode $%04X, loop $%06X)",
+				pc, prev_op, p.loop_pc));
+
+	p.loops++;
+	p.last_loop = c.sys->maincpu().local_time();
+	return false;
+}
+
+void s2verify_state::compare_trap_entry()
+{
+	auto const &fn = m_db.functions[m_trap_func];
+	for (int i = 0; i < 2; i++)
+	{
+		auto &c = m_ctx[i];
+		auto &cpu = c.sys->maincpu();
+		auto &space = cpu.space(AS_PROGRAM);
+		u32 const sp = u32(cpu.state_int(M68K_SP)) & 0xffffff;
+		u32 const vector = space.read_dword(TRAP_VECTOR), saved_pc = space.read_dword(sp + 2);
+		u16 const sr = u16(cpu.state_int(M68K_SR)), saved_sr = space.read_word(sp);
+		if (vector != fn.start || saved_pc != m_trap_pc + 2 || saved_sr != TRAP_SR || sr != TRAP_SR)
+		{
+			mismatch("ERROR_TRAP", util::string_format("%s bad TRAP #0 frame: vector $%08X, SR $%04X, saved SR $%04X, saved PC $%08X",
+					c.name, vector, sr, saved_sr, saved_pc), {}, 0);
+			return;
+		}
+	}
+	event const entry{ EV_TRAP_ENTRY, false, m_trap_func, fn.start, m_trap_sp - 6, 0, m_frame };
+	std::vector<diff_entry> diffs;
+	u32 total = 0;
+	if (!compare_state(entry, diffs, total))
+	{
+		mismatch("ERROR_TRAP", "machine state differs at TRAP #0 entry", std::move(diffs), total);
+		return;
+	}
+	m_trap_phase = TRAP_RUN;
+	for (int i = 0; i < 2; i++)
+	{
+		auto &c = m_ctx[i];
+		c.func_entries[m_trap_func]++;
+		m_trap[i].steps = 0;
+		m_trap[i].z80_cycles = c.sys->z80().total_cycles();
+		m_trap[i].z80_r = u32(c.sys->z80().state_int(Z80_R));
+		m_trap[i].z80_pc = c.sys->z80().pc();
+		trace_note(i, "# matched TRAP #0 exception entry");
+	}
+	m_trap[0].loop_pc = fn.start;
+	// In normal lockstep C is free. A free infinite loop would monopolize the scheduler
+	// until the core's free-run limit; charge cycles during this terminal observation only.
+	m_hyb->maincpu().set_free_region(0, 0);
+	m_trap_timer->adjust(attotime::from_usec(2000));
+	resume(m_ctx[0]);
+	resume(m_ctx[1]);
+}
+
+TIMER_CALLBACK_MEMBER(s2verify_state::finish_trap)
+{
+	if (m_finished || m_halted)
+		return;
+	if (m_trap_phase == TRAP_ENTER)
+	{
+		mismatch("ERROR_TRAP", util::string_format("TRAP #0 entry deadline: ref %u and hyb %u boundaries observed",
+				m_trap[0].steps, m_trap[1].steps), {}, 0);
+		return;
+	}
+	for (int i = 0; i < 2; i++)
+	{
+		auto &c = m_ctx[i];
+		auto &p = m_trap[i];
+		auto &z80 = c.sys->z80();
+		if (p.loops < 8 || p.last_loop + attotime::from_usec(25) < machine().time())
+		{
+			mismatch("ERROR_TRAP", util::string_format("%s stopped making progress in its ErrorTrap loop (%u iterations)", c.name, p.loops), {}, 0);
+			return;
+		}
+		p.z80_elapsed = z80.total_cycles() - p.z80_cycles;
+		// Total cycles alone are not evidence of execution (a suspended CPU can eat cycles).
+		if (!c.sys->z80_has_bus() || c.sys->z80_is_reset() || z80.suspended() || z80.state_int(Z80_HALT) ||
+				!p.z80_elapsed || (z80.state_int(Z80_R) == p.z80_r && z80.pc() == p.z80_pc))
+		{
+			mismatch("ERROR_TRAP", util::string_format("%s Z80 did not continue executing during ErrorTrap", c.name), {}, 0);
+			return;
+		}
+	}
+	m_trap_phase = TRAP_DONE;
+	finish_scenario();
+}
 
 //-------------------------------------------------
 //  injected calls
@@ -2229,6 +2494,8 @@ void s2verify_state::harness_presave()
 	w.v(m_last_good.valid); w.v(m_last_good.ev); w.v(m_last_good.frame); w.v(m_last_good.sync);
 	for (auto &in : m_injects) { w.v(in.done); w.v(in.rng); }
 	w.v(m_inj_calls);
+	if (m_trap_func >= 0)
+		w.v(m_trap_phase);
 	if (w.overflow)
 		osd_printf_error("s2verify: harness state does not fit the checkpoint buffer; checkpoint will not restore correctly\n");
 	m_hstate_len = w.overflow ? 0 : w.pos;
@@ -2274,6 +2541,26 @@ void s2verify_state::harness_postload()
 	r.v(m_last_good.valid); r.v(m_last_good.ev); r.v(m_last_good.frame); r.v(m_last_good.sync);
 	for (auto &in : m_injects) { r.v(in.done); r.v(in.rng); }
 	r.v(m_inj_calls);
+	if (m_trap_func >= 0)
+	{
+		// Automatic checkpoints are taken at V_Int, before installing the fixture.
+		// Do not silently resume a manual save made partway through this terminal test.
+		trap_phase saved_phase = TRAP_PENDING;
+		if (r.pos < r.len)
+			r.v(saved_phase);
+		if (saved_phase != TRAP_PENDING)
+			fatal_config("load a checkpoint from before the ErrorTrap fixture started");
+		if (m_trap_phase != TRAP_PENDING)
+		{
+			for (int i = 0; i < 2; i++)
+				set_boundary_map(i, false);
+			if (m_cfg.zero_time_c)
+				m_hyb->maincpu().set_free_region(0x100000, 0x400000);
+			for (auto &probe : m_trap)
+				probe = {};
+			m_trap_phase = TRAP_PENDING;
+		}
+	}
 	if (r.bad)
 		osd_printf_error("s2verify: checkpoint harness state is truncated\n");
 	osd_printf_info("s2verify: resumed from checkpoint at frame %u, sync %u\n", m_frame, unsigned(m_full_syncs));
