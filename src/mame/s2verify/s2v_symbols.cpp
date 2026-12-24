@@ -8,6 +8,8 @@
 #include "emu.h"
 #include "s2v_symbols.h"
 
+#include <regex>
+
 #include "hashing.h"
 
 #include <rapidjson/document.h>
@@ -322,6 +324,31 @@ bool database::load_hyb(const std::string &path, std::string &err)
 			f.patch_len = r.HasMember("patch_len") ? num(r["patch_len"]) : 6;
 			f.body_reentry_ok = r.HasMember("body_reentry_ok") && r["body_reentry_ok"].IsBool() && r["body_reentry_ok"].GetBool();
 		}
+	// "canonical": [{"function": name, "c_symbol": sym, "c_addr": addr}]: functions whose C version is
+	// called directly from other C code; reaching c_addr in the hybrid is an entry of the function.
+	if (d.HasMember("canonical") && d["canonical"].IsArray())
+	{
+		std::unordered_map<std::string, int> by_name;
+		for (int i = 0; i < int(functions.size()); i++)
+			by_name.emplace(functions[i].name, i);
+		for (auto &r : d["canonical"].GetArray())
+		{
+			auto it = by_name.find(str(r, "function"));
+			if (it == by_name.end())
+			{
+				err = util::string_format("%s: canonical function %s is not in the function table", path, str(r, "function"));
+				return false;
+			}
+			u32 const addr = num(r["c_addr"]);
+			if (func_by_start.count(addr) || !canon_by_addr.emplace(addr, it->second).second)
+			{
+				err = util::string_format("%s: canonical %s at %06X collides with another entry (identical code folded?)", path, str(r, "function"), addr);
+				return false;
+			}
+			functions[it->second].canon_addr = addr;
+			functions[it->second].canon_name = str(r, "c_symbol");
+		}
+	}
 	if (d.HasMember("new_code_region") && d["new_code_region"].IsArray() && d["new_code_region"].Size() == 2)
 	{
 		new_code_start = num(d["new_code_region"][0]);
@@ -356,6 +383,32 @@ bool database::load_contracts(const std::string &path, std::string &err)
 		if (name == "default" || name.rfind("_", 0) == 0)
 			continue;
 		contracts[name] = parse_contract(it->value, default_contract);
+	}
+	// "_patterns": [{"match": "<regex over function names>", "contract": {...}, "reason": "..."}]
+	// applies a contract to every function whose name matches and that has no entry of its own
+	// (e.g. nosync for all jmpTo stubs).  Needs the function table (load_syms) first.
+	if (d.HasMember("_patterns") && d["_patterns"].IsArray())
+	{
+		for (auto const &p : d["_patterns"].GetArray())
+		{
+			if (!p.IsObject() || !p.HasMember("match") || !p["match"].IsString() || !p.HasMember("contract"))
+			{
+				err = path + ": each _patterns entry needs \"match\" and \"contract\"";
+				return false;
+			}
+			if (!p.HasMember("reason") || !p["reason"].IsString() || !*p["reason"].GetString())
+			{
+				err = path + ": _patterns entry " + p["match"].GetString() + " has no reason";
+				return false;
+			}
+			std::regex re;
+			try { re = std::regex(p["match"].GetString()); }
+			catch (std::regex_error const &e) { err = path + ": bad regex " + p["match"].GetString(); return false; }
+			contract const c = parse_contract(p["contract"], default_contract);
+			for (auto const &f : functions)
+				if (!contracts.count(f.name) && std::regex_search(f.name, re))
+					contracts[f.name] = c;
+		}
 	}
 	return true;
 }
@@ -526,6 +579,15 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 	cfg.report = p("report");
 	cfg.record = p("record");
 	cfg.mode = str(d, "mode", "focused");
+	{
+		std::string const regs = str(d, "regs", "contract");
+		if (regs != "contract" && regs != "off")
+		{
+			err = path + ": \"regs\" must be \"contract\" or \"off\"";
+			return false;
+		}
+		cfg.compare_regs = regs == "contract";
+	}
 	cfg.arm_at = str(d, "arm_at", "EntryPoint");
 	cfg.on_mismatch = str(d, "on_mismatch", "exit");
 	if (d.HasMember("stop_after_mismatches")) cfg.stop_after_mismatches = num(d["stop_after_mismatches"]);

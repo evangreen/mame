@@ -621,6 +621,9 @@ void s2verify_state::build_maps(sysctx &c, bool hyb)
 			for (u32 a = f.start + (hyb ? f.patch_len : 0); a < f.end; a += 2)
 				set(a, hyb ? F_BODY : F_COVER);
 	}
+	if (hyb)
+		for (auto const &ca : m_db.canon_by_addr)
+			set(ca.first, F_START);
 	for (u32 a : hyb ? m_db.idle_hyb : m_db.idle_ref)
 		set(a, F_IDLE);
 	set(INJECT_SENTINEL, F_SENTINEL);
@@ -925,16 +928,30 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 		return false;
 	}
 	c.guard_pc = ~0U;
-	auto it = m_db.func_by_start.find(pc);
-	if (it == m_db.func_by_start.end())
+	int fi = -1;
+	bool via_canon = false;
+	if (auto it = m_db.func_by_start.find(pc); it != m_db.func_by_start.end())
+		fi = it->second;
+	else if (c.is_hyb)
+	{
+		auto ct = m_db.canon_by_addr.find(pc);
+		if (ct == m_db.canon_by_addr.end())
+			return false;
+		fi = ct->second;
+		via_canon = true;
+		// A legacy caller reaches a canonical function through its original address and shim
+		// (original entry -> thunk -> X_c -> X): the canonical entry is the same call, not a new one.
+		if (!c.stack.empty() && c.stack.back().func == fi)
+			return false;
+	}
+	else
 		return false;
-	int const fi = it->second;
 	// A branch back to the start of the function we are already in, at the same stack depth, is a
 	// loop back-edge (e.g. NemDecRun's 'bra.s NemDecRun'), not a new call.  The same goes for the other
 	// entry points of the same routine (functions of one group, e.g. NemDecRun / NemDecRun_Resume).
 	if (!c.stack.empty() && c.stack.back().entry_sp == sp && m_db.functions[c.stack.back().func].group == m_db.functions[fi].group)
 		return false;
-	bool const replaced = m_db.functions[fi].replaced;
+	bool const replaced = m_db.functions[fi].replaced || via_canon;
 	bool const was_in_span = c.span_depth > 0;
 	if (m_profiling && &c == &m_ctx[0])
 	{
@@ -1023,7 +1040,13 @@ bool s2verify_state::on_boundary(int idx, offs_t pc, u16 prev_op)
 		if (!source && !bridge)
 		{
 			// Do not enter the callee: it is neither executed nor credited with coverage.
-			int const dest = (f & F_START) && step ? m_db.func_by_start.at(pc) : -1;
+			int dest = -1;
+			if ((f & F_START) && step)
+			{
+				auto const it = m_db.func_by_start.find(pc);
+				auto const ct = m_db.canon_by_addr.find(pc);
+				dest = it != m_db.func_by_start.end() ? it->second : ct != m_db.canon_by_addr.end() ? ct->second : -1;
+			}
 			queue_event(c, EV_INJECT_BOUNDARY, dest, pc, sp);
 			stop(c);
 			return true;
@@ -1707,7 +1730,18 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 	if (last.kind == EV_EXIT && last.func >= 0 && m_db.functions[last.func].kind == FK_INTERRUPT && (r.span_depth || h.span_depth))
 		skip_regs = true;
 	bool const forwarding = last.kind == EV_INJECT_BOUNDARY;
-	if (forwarding || (!m_first_sync && !skip_regs))
+	if (!m_cfg.compare_regs)
+	{
+		// Canonical C: registers are no longer part of the interface, but the SR system byte
+		// (interrupt mask, supervisor bit) still decides which interrupts are accepted.
+		if (!m_first_sync && !skip_regs)
+		{
+			u32 const rsr = u32(rc.state_int(M68K_SR)), hsr = u32(hc.state_int(M68K_SR));
+			if ((rsr & 0xff00) != (hsr & 0xff00))
+				add("REG", "sr (system byte)", 16, rsr, hsr);
+		}
+	}
+	else if (forwarding || (!m_first_sync && !skip_regs))
 	{
 		const contract &k = m_db.contract_for(last.func);
 		u16 mask = forwarding ? 0x7fff : last.kind == EV_ENTRY ? k.in : last.kind == EV_EXIT ? k.out : 0;

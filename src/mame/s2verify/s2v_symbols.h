@@ -31,6 +31,8 @@ struct function_info
 	bool body_reentry_ok = false; // replacement deliberately jumps back into the original body (wrappers)
 	u32 impl_addr = 0;
 	std::string impl_name;
+	u32 canon_addr = 0;         // hybrid: address of the canonical C function (direct C calls enter here)
+	std::string canon_name;
 };
 
 struct ram_var
@@ -63,6 +65,7 @@ struct run_config
 	std::string base_dir;
 	std::string ref_rom, hyb_rom, syms, hyb, contracts, scenario, report, record;
 	std::string mode = "focused";          // focused | strict
+	bool compare_regs = true;              // "regs": "contract" (default) | "off" (canonical C: only the SR system byte)
 	std::string arm_at = "EntryPoint";
 	std::string on_mismatch = "exit";      // exit | break | log
 	u32 stop_after_mismatches = 1;
@@ -95,6 +98,7 @@ public:
 
 	std::vector<function_info> functions;          // sorted by start
 	std::unordered_map<u32, int> func_by_start;
+	std::unordered_map<u32, int> canon_by_addr;    // hybrid only: canonical C entry -> function
 	std::map<u32, int> func_by_start_ordered;
 	std::vector<u32> idle_ref, idle_hyb;
 	std::vector<ram_var> ram;                      // sorted by addr
