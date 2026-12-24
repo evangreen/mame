@@ -217,12 +217,15 @@ void m68000_device::execute_run()
 				if(debugger_enabled())
 					debugger_instruction_hook(m_ipc);
 				if(free_insn) [[unlikely]] {
+					freeze_cycle_time();
 					m_free_prev = true;
 					m_free_boost = 1 << 16;
 					m_icount += m_free_boost;
 				}
 			}
 			(this->*(m_handlers_f[m_inst_state]))();
+			if(m_free_boost) [[unlikely]]
+				thaw_cycle_time();
 			if(m_free_boost && m_icount <= 0) [[unlikely]] {
 				// the timeslice was aborted (suspend, timer) during a boosted free instruction: the
 				// scheduler counted the boost as stolen cycles; take it back when we return

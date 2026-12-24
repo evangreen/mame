@@ -104,6 +104,8 @@ void device_execute_interface::abort_timeslice() noexcept
 	{
 		m_cycles_stolen += *m_icountptr;
 		m_cycles_running -= *m_icountptr;
+		if (m_cycle_time_frozen)
+			m_time_icount -= *m_icountptr; // keep the frozen time unchanged after shrinking the slice
 		*m_icountptr = 0;
 	}
 }
@@ -214,8 +216,9 @@ attotime device_execute_interface::local_time() const noexcept
 	// if we're active, add in the time from the current slice
 	if (executing())
 	{
-		assert(m_cycles_running >= *m_icountptr);
-		int cycles = m_cycles_running - *m_icountptr;
+		int const icount = m_cycle_time_frozen ? m_time_icount : *m_icountptr;
+		assert(m_cycles_running >= icount);
+		int cycles = m_cycles_running - icount;
 		return m_localtime + cycles_to_attotime(cycles);
 	}
 	return m_localtime;
@@ -231,8 +234,9 @@ u64 device_execute_interface::total_cycles() const noexcept
 {
 	if (executing())
 	{
-		assert(m_cycles_running >= *m_icountptr);
-		return m_totalcycles + m_cycles_running - *m_icountptr;
+		int const icount = m_cycle_time_frozen ? m_time_icount : *m_icountptr;
+		assert(m_cycles_running >= icount);
+		return m_totalcycles + m_cycles_running - icount;
 	}
 	else
 		return m_totalcycles;

@@ -1078,7 +1078,7 @@ void s2verify_state::halt_both()
 std::string s2verify_state::event_text(const event &e) const
 {
 	if (e.kind == EV_IO)
-		return util::string_format("IOSYNC write %s = %04X (in %s)", e.pc == 2 ? "VDP register" : e.pc ? "Z80 reset ($A11200)" : "Z80 bus request ($A11100)", e.sp, func_name(e.func));
+		return util::string_format("IOSYNC write %s = %04X (in %s)", e.pc == 3 ? "PSG" : e.pc == 2 ? "VDP register" : e.pc ? "Z80 reset ($A11200)" : "Z80 bus request ($A11100)", e.sp, func_name(e.func));
 	std::string s = util::string_format("%s %s", ev_names[e.kind], func_name(e.func));
 	if (e.abnormal)
 		s += " (unwound)";
@@ -1178,9 +1178,8 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 	}
 	if (last.kind == EV_IO)
 	{
-		// Both systems made the same Z80 bus/reset write; apply both at this same instant so the
-		// two Z80s stop or start on the same cycle.  No state comparison here: the CPUs are in the
-		// middle of an instruction, inside code that may legitimately differ.
+		// Audio and timing-sensitive register writes take effect at the rendezvous, outside
+		// either CPU's timeslice. Do not compare general state in the middle of an instruction.
 		m_ref->apply_pending_io();
 		m_hyb->apply_pending_io();
 		if (m_cfg.trace_events)
@@ -1360,7 +1359,10 @@ bool s2verify_state::io_defer(int idx, int reg, u16 data, u16 mem_mask)
 	// cycle.  Applying it immediately is not slice-invariant: MAME's Z80 eats whole timeslices while the
 	// bus is requested, and the two systems see different timeslice boundaries, which over a few
 	// hundred frames shifts one Z80 by a cycle.  (Found with REF vs REF in focused mode.)
-	queue_event(c, EV_IO, c.stack.empty() ? -1 : c.stack.back().func, reg, reg == 2 ? data : data & (mem_mask == 0x00ff ? 0x00ff : 0xff00));
+	// Compare only the byte(s) the device uses: PSG is on the low lane, while
+	// 68k word writes to the Z80 control registers use the high lane.
+	u16 const mask = reg == 2 ? 0xffff : (reg == 3 || mem_mask == 0x00ff) ? 0x00ff : 0xff00;
+	queue_event(c, EV_IO, c.stack.empty() ? -1 : c.stack.back().func, reg, data & mask);
 	stop(c);
 	return true;
 }

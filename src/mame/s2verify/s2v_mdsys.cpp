@@ -109,8 +109,10 @@ void s2v_mdsys_device::apply_pending_io()
 		do_req_z80_bus(m_pending_io_data, m_pending_io_mask);
 	else if (m_pending_io_reg == 1)
 		do_req_z80_reset(m_pending_io_data, m_pending_io_mask);
-	else
+	else if (m_pending_io_reg == 2)
 		m_vdp->vdp_w(2, m_pending_io_data, m_pending_io_mask);
+	else
+		m_vdp->vdp_w(8, m_pending_io_data, m_pending_io_mask); // PSG (all four port addresses are mirrors)
 }
 
 // VDP register writes ($8rvv to the control port) are held and applied in both systems at the same
@@ -119,11 +121,15 @@ void s2v_mdsys_device::apply_pending_io()
 // earlier in emulated time than the original does.
 void s2v_mdsys_device::vdp_write(offs_t offset, u16 data, u16 mem_mask)
 {
-	if ((offset & ~1) == 2 && mem_mask == 0xffff && (data & 0xc000) == 0x8000 && m_io_defer && !machine().side_effects_disabled()
-		&& !m_vdp->get_verify_state().command_pending && m_io_defer(*this, 2, data, mem_mask))
+	int reg = -1;
+	if ((offset & ~1) == 2 && mem_mask == 0xffff && (data & 0xc000) == 0x8000 && !m_vdp->get_verify_state().command_pending)
+		reg = 2;
+	else if ((offset & ~3) == 8 && ACCESSING_BITS_0_7)
+		reg = 3; // The PSG updates its stream against scheduler time; never do that on a boosted C timeslice.
+	if (reg >= 0 && m_io_defer && !machine().side_effects_disabled() && m_io_defer(*this, reg, data, mem_mask))
 	{
 		m_pending_io_valid = true;
-		m_pending_io_reg = 2;
+		m_pending_io_reg = reg;
 		m_pending_io_data = data;
 		m_pending_io_mask = mem_mask;
 		return;

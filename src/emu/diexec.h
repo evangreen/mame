@@ -217,6 +217,10 @@ protected:
 
 	// for use by devcpu for now...
 	void set_icountptr(int &icount) { assert(!m_icountptr); m_icountptr = &icount; }
+	// A CPU may borrow budget to execute an instruction atomically without advancing emulated time.
+	// Freeze the slice position so MMIO and the scheduler do not see that artificial budget.
+	void freeze_cycle_time() noexcept { m_time_icount = *m_icountptr; m_cycle_time_frozen = true; }
+	void thaw_cycle_time() noexcept { m_cycle_time_frozen = false; }
 	int standard_irq_callback(int irqline, offs_t pc);
 
 	// debugger hooks
@@ -305,6 +309,8 @@ protected:  // TODO: decide whether to bring up the wait-state methods
 private:
 	int                     m_cycles_running;           // number of cycles we are executing
 	int                     m_cycles_stolen;            // number of cycles we artificially stole
+	int                     m_time_icount = 0;          // slice position exposed to time queries while frozen
+	bool                    m_cycle_time_frozen = false;
 
 	// suspend states
 	u32                     m_suspend;                  // suspend reason mask (0 = not suspended)

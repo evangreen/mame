@@ -106,7 +106,11 @@ Added after the first status update:
   core's pending-cycles counter) to the same cycle, the first at or after max(now, both effective
   times), so they continue in lockstep; the TIME check compares total + pending cycles; (c) free
   instructions run with a 64K-cycle boost so a timeslice end cannot split them (if a suspend or timer
-  aborts the slice inside one, the boost is taken back from the scheduler's count).  Result: htz1_end
+  aborts the slice inside one, the boost is taken back from the scheduler's count). Time queries
+  during a boosted instruction see its unboosted start time; leaking the artificial budget into
+  MMIO made the clock go backwards at PSG startup and prevented split-screen H-blank polling from
+  observing the blanking interval. The 68k's PSG writes also rendezvous, like the Z80 bus and VDP
+  register writes. Result: htz1_end
   in the hybrid reaches the results screen like REF vs REF (RunObjects 3818; REF vs REF 3710 focused,
   3819 strict), REF waits 2.4 s instead of 23 s.  `sync_credit` was removed.  `S2V_WAITSTATS=1` and
   `S2V_RDVLOG=<file>` print rendezvous timing diagnostics.
