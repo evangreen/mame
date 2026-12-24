@@ -42,9 +42,10 @@ enum : u8 { F_START = 1, F_IDLE = 2, F_BODY = 4, F_COVER = 8, F_SENTINEL = 16 };
 
 // Return address used for injected calls: an unused, never-executed ROM word in both images.
 constexpr u32 INJECT_SENTINEL = 0x3FFFF0;
-enum : u8 { EV_ENTRY = 0, EV_EXIT, EV_IDLE, EV_IO };
+constexpr unsigned INJECT_BOUNDARY_STEP_LIMIT = 256;
+enum : u8 { EV_ENTRY = 0, EV_EXIT, EV_IDLE, EV_IO, EV_INJECT_BOUNDARY };
 
-const char *const ev_names[] = { "ENTRY", "EXIT", "IDLE", "IOSYNC" };
+const char *const ev_names[] = { "ENTRY", "EXIT", "IDLE", "IOSYNC", "INJECT_BOUNDARY" };
 
 struct event
 {
@@ -112,7 +113,7 @@ struct fill_spec { int reg; u32 addr; s32 off; u32 len; u8 mask; };
 struct inject_t
 {
 	u32 frame = 0;
-	int func = -1;
+	int func = -1, until = -1;        // stop before the first function transfer
 	u32 count = 1, per_frame = 16, done = 0;
 	u64 rng = 0;
 	std::vector<reg_spec> regs;
@@ -199,8 +200,17 @@ private:
 	u32 m_inj_left = 0;                 // calls left in this frame's batch
 	std::string m_inj_desc;             // description of the call in progress (for reports)
 	u64 m_inj_calls = 0;
-	struct { u32 regs[16]; u32 sr; u32 pc; std::vector<u16> ram; } m_inj_snap[2];
-	bool start_injection_if_due();
+	struct
+	{
+		u32 regs[16], sr, pc, guard_pc, guard_sp;
+		int span_depth;
+		std::vector<u16> ram;
+		std::vector<frame_t> stack;
+	} m_inj_snap[2];
+	std::vector<u32> m_inj_bitmap;       // all instruction boundaries while checking a stub
+	unsigned m_inj_steps[2] = {};
+	bool start_injection_if_due(int first = 0, bool boundary_only = false);
+	void set_boundary_map(int idx, bool inject_boundary);
 	void inject_one();
 	void inject_restore(bool resume_game);
 	static u64 xorshift(u64 &s) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
@@ -417,7 +427,7 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 		else if (tok[0] == "inject")
 		{
 			// inject <frame> <Function> [count=N] [per_frame=K] [seed=S] [dN|aN=<val|rand|rand:MASK|obj>] [ccr=rand]
-			//        [fill=<aN|sym>[+off]:<len>]
+			//        [fill=<aN|sym>[+off]:<len>] [until=<callee>]
 			if (tok.size() < 3)
 				return bad("expected: inject <frame> <Function> [count=N] [per_frame=K] [seed=S] [reg=spec] [fill=base:len]");
 			inject_t in;
@@ -440,6 +450,16 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 				else if (k == "per_frame") in.per_frame = std::max<u32>(1, strtoul(v.c_str(), nullptr, 0));
 				else if (k == "seed") seed = strtoull(v.c_str(), nullptr, 0) * 0x9E3779B97F4A7C15ULL + 1;
 				else if (k == "ccr") in.rand_ccr = (v == "rand");
+				else if (k == "until")
+				{
+					if (in.until >= 0)
+						return bad("duplicate until option");
+					for (int f = 0; f < int(m_db.functions.size()); f++)
+						if (m_db.functions[f].name == v)
+							in.until = f;
+					if (in.until < 0 || in.until == in.func)
+						return bad("until must name a different known function: '" + v + "'");
+				}
 				else if (k == "fill")
 				{
 					fill_spec fs{ -1, 0, 0, 0, 0xff };
@@ -481,6 +501,8 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 				else
 					return bad("unknown inject option '" + k + "'");
 			}
+			if (in.until >= 0 && (!in.count || !m_db.functions[in.func].replaced))
+				return bad("until requires a replaced source and a positive count");
 			in.rng = seed | 1;
 			in.text = line;
 			m_injects.push_back(in);
@@ -659,6 +681,12 @@ void s2verify_state::machine_start()
 	for (auto &ep : m_entry_pokes)
 		m_entry_sync[ep.func] = true;
 	m_profiling = !m_cfg.profile.empty();
+	if (std::any_of(m_injects.begin(), m_injects.end(), [] (const inject_t &in) { return in.until >= 0; }))
+	{
+		if (m_profiling || !m_db.new_code_end)
+			fatal_config("inject until requires a hybrid code region and cannot be used during profiling");
+		m_inj_bitmap.assign(0x800000 / 32, ~0U);
+	}
 	if (m_profiling)
 	{
 		m_prof.resize(m_db.functions.size() + 1); // last slot: code outside any known function
@@ -713,9 +741,7 @@ void s2verify_state::machine_start()
 		if (m_profiling && i == 0)
 			std::fill(c.bitmap.begin(), c.bitmap.end(), ~0U);
 		install_taps(c);
-		c.sys->maincpu().set_boundary_hook(
-				[this, i] (offs_t pc, u16 prev) { return on_boundary(i, pc, prev); },
-				c.bitmap.data(), true);
+		set_boundary_map(i, false);
 		if (c.is_hyb && m_cfg.zero_time_c)
 			c.sys->maincpu().set_free_region(0x100000, 0x400000);
 		c.sys->set_irq_changed_callback([this] (s2v_mdsys_device &s) { irq_changed(s); });
@@ -909,6 +935,14 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 	return false;
 }
 
+void s2verify_state::set_boundary_map(int idx, bool inject_boundary)
+{
+	auto &c = m_ctx[idx];
+	c.sys->maincpu().set_boundary_hook(
+			[this, idx] (offs_t pc, u16 prev) { return on_boundary(idx, pc, prev); },
+			inject_boundary ? m_inj_bitmap.data() : c.bitmap.data(), true);
+}
+
 bool s2verify_state::on_boundary(int idx, offs_t pc, u16 prev_op)
 {
 	if (!m_enabled || m_halted)
@@ -922,6 +956,25 @@ bool s2verify_state::on_boundary(int idx, offs_t pc, u16 prev_op)
 	auto &cpu = c.sys->maincpu();
 	u32 const sp = u32(cpu.state_int(M68K_SP));
 	bool want_stop = false;
+
+	if (m_inj_active >= 0 && m_injects[m_inj_active].until >= 0)
+	{
+		auto const &in = m_injects[m_inj_active];
+		unsigned const step = m_inj_steps[idx]++;
+		// The reference may execute only the original branch. The hybrid may also run
+		// its runtime bridge and compiled stub, but never stray into other original code.
+		bool const source = !step && pc == m_db.functions[in.func].start;
+		bool const bridge = step && step < INJECT_BOUNDARY_STEP_LIMIT && c.is_hyb &&
+				pc >= m_db.new_code_start && pc < m_db.new_code_end;
+		if (!source && !bridge)
+		{
+			// Do not enter the callee: it is neither executed nor credited with coverage.
+			int const dest = (f & F_START) && step ? m_db.func_by_start.at(pc) : -1;
+			queue_event(c, EV_INJECT_BOUNDARY, dest, pc, sp);
+			stop(c);
+			return true;
+		}
+	}
 
 	if (((prev_op & 0xfff8) == 0x4e70) || (f & F_START))
 		want_stop |= unwind(c, sp, pc, (prev_op & 0xfff8) != 0x4e70);
@@ -1079,6 +1132,9 @@ std::string s2verify_state::event_text(const event &e) const
 {
 	if (e.kind == EV_IO)
 		return util::string_format("IOSYNC write %s = %04X (in %s)", e.pc == 3 ? "PSG" : e.pc == 2 ? "VDP register" : e.pc ? "Z80 reset ($A11200)" : "Z80 bus request ($A11100)", e.sp, func_name(e.func));
+	if (e.kind == EV_INJECT_BOUNDARY && e.func < 0)
+		return e.pc == INJECT_SENTINEL ? "INJECT_BOUNDARY (returned without reaching callee)" :
+				util::string_format("INJECT_BOUNDARY (unexpected PC $%06X or instruction limit)", e.pc);
 	std::string s = util::string_format("%s %s", ev_names[e.kind], func_name(e.func));
 	if (e.abnormal)
 		s += " (unwound)";
@@ -1178,6 +1234,11 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 	}
 	if (last.kind == EV_IO)
 	{
+		if (m_inj_active >= 0 && m_injects[m_inj_active].until >= 0)
+		{
+			mismatch("INJECT_TARGET", "forwarding stub attempted synchronized I/O before reaching its callee", {}, 0);
+			return;
+		}
 		// Audio and timing-sensitive register writes take effect at the rendezvous, outside
 		// either CPU's timeslice. Do not compare general state in the middle of an instruction.
 		m_ref->apply_pending_io();
@@ -1220,6 +1281,12 @@ void s2verify_state::full_sync(const event &last)
 				m_db.describe_rom(m_cstack_violation_pc, false), m_db.cstack_start, m_db.cstack_end - 1), {}, 0);
 		return;
 	}
+	if (last.kind == EV_INJECT_BOUNDARY && last.func != m_injects[m_inj_active].until)
+	{
+		mismatch("INJECT_TARGET", util::string_format("expected transfer to %s, got %s",
+				func_name(m_injects[m_inj_active].until), event_text(last)), {}, 0);
+		return;
+	}
 	std::vector<diff_entry> diffs;
 	u32 total = 0;
 	if (!compare_state(last, diffs, total))
@@ -1239,9 +1306,9 @@ void s2verify_state::full_sync(const event &last)
 	m_last_good.ref_stack = stack_names(r);
 	m_last_good.hyb_stack = stack_names(h);
 
-	if (m_inj_active >= 0 && r.at_sentinel && h.at_sentinel)
+	if (last.kind == EV_INJECT_BOUNDARY || (m_inj_active >= 0 && r.at_sentinel && h.at_sentinel))
 	{
-		// an injected call returned in both systems and its exit state matched
+		// Either the call returned, or both systems stopped before the requested callee.
 		inject_restore(true);
 		return;
 	}
@@ -1567,10 +1634,11 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 	bool skip_regs = regs_tainted(r) || regs_tainted(h);
 	if (last.kind == EV_EXIT && last.func >= 0 && m_db.functions[last.func].kind == FK_INTERRUPT && (r.span_depth || h.span_depth))
 		skip_regs = true;
-	if (!m_first_sync && !skip_regs)
+	bool const forwarding = last.kind == EV_INJECT_BOUNDARY;
+	if (forwarding || (!m_first_sync && !skip_regs))
 	{
 		const contract &k = m_db.contract_for(last.func);
-		u16 mask = last.kind == EV_ENTRY ? k.in : last.kind == EV_EXIT ? k.out : 0;
+		u16 mask = forwarding ? 0x7fff : last.kind == EV_ENTRY ? k.in : last.kind == EV_EXIT ? k.out : 0;
 		mask &= 0x7fff; // a7 handled below
 		for (int i = 0; i < 15; i++)
 			if (BIT(mask, i))
@@ -1578,7 +1646,7 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 				u32 a = u32(rc.state_int(M68K_D0 + i)), b = u32(hc.state_int(M68K_D0 + i));
 				// A register holding the VDP status each system last read, differing only in its timing
 				// bits (DMA busy, H/V blank, FIFO): the hybrid's free code reads it at another moment.
-				if (a != b && (a >> 16) == (b >> 16) && u16(a) == r.last_vdp_status && u16(b) == h.last_vdp_status && !((a ^ b) & ~0x030eU))
+				if (!forwarding && a != b && (a >> 16) == (b >> 16) && u16(a) == r.last_vdp_status && u16(b) == h.last_vdp_status && !((a ^ b) & ~0x030eU))
 					continue;
 				if (a != b)
 					add("REG", reg_name(i), i, a, b);
@@ -1586,13 +1654,13 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 		if (sp_comparable && rsp != hsp)
 			add("REG", "sp", 15, rsp, hsp);
 		u32 const rsr = u32(rc.state_int(M68K_SR)), hsr = u32(hc.state_int(M68K_SR));
-		bool const ccr = (last.kind == EV_ENTRY && k.ccr_in) || (last.kind == EV_EXIT && k.ccr_out);
+		bool const ccr = forwarding || (last.kind == EV_ENTRY && k.ccr_in) || (last.kind == EV_EXIT && k.ccr_out);
 		u32 const srmask = ccr ? 0xff1f : 0xff00;
 		if ((rsr & srmask) != (hsr & srmask))
 			add("REG", ccr ? "sr" : "sr (system byte)", 16, rsr, hsr);
 		u32 const rpc = u32(rc.state_int(STATE_GENPCBASE)) & 0xffffff, hpc = u32(hc.state_int(STATE_GENPCBASE)) & 0xffffff;
 		bool const hpc_in_c = m_db.new_code_end && hpc >= m_db.new_code_start && hpc < m_db.new_code_end;
-		if (rpc != hpc && !hpc_in_c)
+		if (rpc != hpc && (forwarding || !hpc_in_c))
 			add("REG", "pc", 17, rpc, hpc);
 	}
 
@@ -1850,6 +1918,16 @@ void s2verify_state::write_report()
 				<< ",\n  \"hyb_stack\": " << strlist(m_last_good.hyb_stack) << "},\n";
 	}
 	o << " \"injected_calls\": " << m_inj_calls << ",\n";
+	o << " \"injected_boundaries\": [";
+	bool first_boundary = true;
+	for (auto const &in : m_injects)
+		if (in.until >= 0)
+		{
+			o << (first_boundary ? "" : ", ") << "{\"source\": " << q(m_db.functions[in.func].name)
+					<< ", \"target\": " << q(m_db.functions[in.until].name) << ", \"matched\": " << in.done << "}";
+			first_boundary = false;
+		}
+	o << "],\n";
 	o << " \"hyb_free_cycles\": " << m_ctx[1].sys->maincpu().free_cycles() << ",\n";
 	o << " \"total_cycles\": [" << m_ctx[0].sys->maincpu().total_cycles() << ", " << m_ctx[1].sys->maincpu().total_cycles() << "],\n";
 	o << " \"wait_time\": [" << m_ctx[0].wait_total.as_double() << ", " << m_ctx[1].wait_total.as_double() << "],\n";
@@ -1940,15 +2018,17 @@ void s2verify_state::print_summary()
 //  injected calls
 //-------------------------------------------------
 
-bool s2verify_state::start_injection_if_due()
+bool s2verify_state::start_injection_if_due(int first, bool boundary_only)
 {
 	if (m_inj_active >= 0 || m_finished || m_halted)
 		return false;
-	for (int i = 0; i < int(m_injects.size()); i++)
+	for (int i = first; i < int(m_injects.size()); i++)
 	{
 		auto &in = m_injects[i];
 		if (in.frame <= m_frame && in.done < in.count)
 		{
+			if (boundary_only && in.until < 0)
+				return false;
 			// snapshot both systems (stopped at the V_Int entry, identical) so each call starts from the
 			// real game state and the game continues unchanged afterwards
 			for (int s = 0; s < 2; s++)
@@ -1960,7 +2040,16 @@ bool s2verify_state::start_injection_if_due()
 				sn.regs[15] = u32(cpu.state_int(M68K_SP));
 				sn.sr = u32(cpu.state_int(M68K_SR));
 				sn.pc = u32(cpu.state_int(STATE_GENPCBASE));
-				sn.ram.assign(m_ctx[s].sys->ram(), m_ctx[s].sys->ram() + 0x8000);
+				auto const &c = m_ctx[s];
+				sn.ram.assign(c.sys->ram(), c.sys->ram() + 0x8000);
+				if (in.until >= 0)
+				{
+					sn.stack = c.stack;
+					sn.span_depth = c.span_depth;
+					sn.guard_pc = c.guard_pc;
+					sn.guard_sp = c.guard_sp;
+					set_boundary_map(s, true);
+				}
 			}
 			m_inj_active = i;
 			m_inj_left = std::min(in.per_frame, in.count - in.done);
@@ -2021,6 +2110,7 @@ void s2verify_state::inject_one()
 		space.write_dword(sp & 0xffffff, INJECT_SENTINEL);   // return address
 		cpu.set_state_int(M68K_SP, sp);
 		cpu.set_state_int(STATE_GENPCBASE, fn.start);
+		m_inj_steps[s] = 0;
 		cpu.clear_boundary_skip();
 		c.at_sentinel = false;
 	}
@@ -2045,6 +2135,14 @@ void s2verify_state::inject_restore(bool resume_game)
 			cpu.set_state_int(M68K_D0 + r, sn.regs[r]);
 		cpu.set_state_int(M68K_SP, sn.regs[15]);
 		cpu.set_state_int(M68K_SR, sn.sr);
+		if (in.until >= 0)
+		{
+			c.stack = sn.stack;
+			c.span_depth = sn.span_depth;
+			c.guard_pc = sn.guard_pc;
+			c.guard_sp = sn.guard_sp;
+			update_gate(c);
+		}
 		cpu.set_irq_gate(cpu.irq_gate_closed());   // re-evaluate interrupts for the restored SR
 		c.at_sentinel = false;
 	}
@@ -2058,12 +2156,19 @@ void s2verify_state::inject_restore(bool resume_game)
 	{
 		auto &cpu = m_ctx[s].sys->maincpu();
 		cpu.set_state_int(STATE_GENPCBASE, m_inj_snap[s].pc);
+		if (in.until >= 0)
+			set_boundary_map(s, false);
 		cpu.clear_boundary_skip();
 	}
+	int const next = m_inj_active + 1;
 	m_inj_active = -1;
 	m_inj_desc.clear();
 	if (resume_game)
 	{
+		// Other due boundary directives can use this same game snapshot, without
+		// running a V-Int between stubs or re-running any directive's per-frame quota.
+		if (in.until >= 0 && start_injection_if_due(next, true))
+			return;
 		resume(m_ctx[0]);
 		resume(m_ctx[1]);
 	}
