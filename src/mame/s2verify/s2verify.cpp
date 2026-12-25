@@ -74,8 +74,10 @@ struct diff_entry
 	u32 hyb;
 };
 
-struct pad_change { u32 frame; int port; u8 buttons; };
-struct poke_t { u32 frame; int size; u32 addr; u32 value; std::string text; };
+struct pad_change { u32 frame; int port; u8 buttons; int group = 0; bool cancelled = false; };
+struct poke_t { u32 frame; int size; u32 addr; u32 value; std::string text; int group = 0; };
+// 'sync <Function> [nth]': later 'at' lines (and 'end') count frames from that entry's frame
+struct sync_point { int func; u32 nth; bool fired = false; u32 base = 0; };
 
 struct sysctx
 {
@@ -182,6 +184,9 @@ private:
 	std::vector<entry_poke> m_entry_pokes;
 	std::vector<bool> m_entry_sync;
 	std::vector<u32> m_entry_count;
+	std::vector<sync_point> m_syncs;   // group g (1-based) = m_syncs[g - 1]
+	int m_parse_group = 0;
+	int m_end_group = 0;
 
 	// profile mode (reference only): per-function statistics, coverage and RAM access attribution
 	struct prof_func { u64 entries = 0, cycles = 0; u32 cycles_max = 0; u16 regs_changed = 0; std::unordered_map<int, u64> callers; std::unique_ptr<u8[]> ram; };
@@ -294,6 +299,15 @@ private:
 	bool unwind(sysctx &c, u32 sp, u32 pc, bool abnormal);
 	bool enter(sysctx &c, u32 pc, u32 sp);
 	void queue_event(sysctx &c, u8 kind, int func, u32 pc, u32 sp, bool abnormal = false);
+	// frame of a scenario item in sync group g (0 = absolute); ~0 while its sync has not happened
+	u32 group_frame(int g, u32 frame) const
+	{
+		if (g == 0)
+			return frame;
+		auto const &sp = m_syncs[g - 1];
+		return sp.fired ? sp.base + frame : ~0U;
+	}
+	u32 pad_frame(const pad_change &pc) const { return group_frame(pc.group, pc.frame); }
 	void update_gate(sysctx &c);
 	void stop(sysctx &c);
 	void resume(sysctx &c);
@@ -405,6 +419,7 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 			if (tok.size() < 2)
 				return bad("expected: end <frame>");
 			m_end_frame = strtoul(tok[1].c_str(), nullptr, 0);
+			m_end_group = m_parse_group;
 		}
 		else if (tok[0] == "at_entry")
 		{
@@ -545,6 +560,28 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 			if (m_trap_func < 0)
 				return bad("error_trap requires a hybrid replacement for ErrorTrap");
 		}
+		else if (tok[0] == "sync")
+		{
+			// sync <Function> [nth]: the following 'at' lines and 'end' count frames from the frame of
+			// the nth entry of <Function> (default the first).  When it happens, the inputs of earlier
+			// phases that have not happened yet are cancelled and both pads are released, so a phase
+			// boundary that comes earlier or later than expected (load lag that depends on the hybrid's
+			// timing) cannot leave a stray button press in the next phase.
+			if (tok.size() < 2)
+				return bad("expected: sync <Function> [nth]");
+			sync_point sp;
+			sp.func = -1;
+			for (int f = 0; f < int(m_db.functions.size()); f++)
+				if (m_db.functions[f].name == tok[1])
+					sp.func = f;
+			if (sp.func < 0)
+				return bad("unknown function '" + tok[1] + "'");
+			sp.nth = tok.size() > 2 ? strtoul(tok[2].c_str(), nullptr, 0) : 1;
+			m_syncs.push_back(sp);
+			m_parse_group = int(m_syncs.size());
+			m_pad_changes.push_back({0, 0, 0, m_parse_group});
+			m_pad_changes.push_back({0, 1, 0, m_parse_group});
+		}
 		else if (tok[0] == "expect_reached")
 		{
 			for (size_t i = 1; i < tok.size(); i++)
@@ -570,9 +607,9 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 				if (!ok)
 					return bad("bad buttons '" + tok[3] + "' (use UP DOWN LEFT RIGHT A B C START joined by +, or -)");
 				int port = tok[2] == "pad1" ? 0 : 1;
-				m_pad_changes.push_back({f0, port, b});
+				m_pad_changes.push_back({f0, port, b, m_parse_group});
 				if (dots != std::string::npos)
-					m_pad_changes.push_back({f1 + 1, port, 0});
+					m_pad_changes.push_back({f1 + 1, port, 0, m_parse_group});
 			}
 			else if (tok[2] == "snap")
 				m_snap_frames.push_back(f0);
@@ -592,6 +629,7 @@ bool s2verify_state::load_scenario(const std::string &path, std::string &err)
 				}
 				p.addr &= 0xffffff;
 				p.text = line;
+				p.group = m_parse_group;
 				m_pokes.push_back(p);
 			}
 			else
@@ -721,6 +759,8 @@ void s2verify_state::machine_start()
 	m_entry_count.assign(m_db.functions.size(), 0);
 	for (auto &ep : m_entry_pokes)
 		m_entry_sync[ep.func] = true;
+	for (auto &sp : m_syncs)
+		m_entry_sync[sp.func] = true;
 	m_profiling = !m_cfg.profile.empty();
 	if (m_trap_func >= 0)
 	{
@@ -1408,6 +1448,17 @@ void s2verify_state::full_sync(const event &last)
 	if (last.kind == EV_ENTRY && last.func >= 0 && m_entry_sync[last.func])
 	{
 		u32 const n = ++m_entry_count[last.func];
+		for (size_t g = 0; g < m_syncs.size(); g++)
+		{
+			auto &sp = m_syncs[g];
+			if (sp.fired || sp.func != last.func || sp.nth != n)
+				continue;
+			sp.fired = true;
+			sp.base = m_frame;
+			for (auto &pc : m_pad_changes)       // earlier phases' inputs still to come: cancelled
+				if (pc.group <= int(g) && !pc.cancelled && pad_frame(pc) > m_frame)
+					pc.cancelled = true;
+		}
 		for (auto &ep : m_entry_pokes)
 			if (ep.func == last.func && ep.nth == n)
 				for (auto &c : m_ctx)
@@ -1617,9 +1668,24 @@ void s2verify_state::on_frame()
 	u8 pads[2] = { m_cur_pad[0], m_cur_pad[1] };
 	if (m_have_scenario)
 	{
+		// the latest change at or before this frame wins (sync groups count from their entry)
+		u32 best[2] = { 0, 0 };
+		int bestg[2] = { 0, 0 };
+		bool have[2] = { false, false };
 		for (auto &pc : m_pad_changes)
-			if (pc.frame <= m_frame)
+		{
+			u32 const f = pad_frame(pc);
+			if (pc.cancelled || f > m_frame)
+				continue;
+			// on a tie the later phase wins (a sync's release beats an earlier phase's change)
+			if (!have[pc.port] || f > best[pc.port] || (f == best[pc.port] && pc.group >= bestg[pc.port]))
+			{
+				best[pc.port] = f;
+				bestg[pc.port] = pc.group;
+				have[pc.port] = true;
 				pads[pc.port] = pc.buttons;
+			}
+		}
 	}
 	else
 	{
@@ -1643,7 +1709,7 @@ void s2verify_state::on_frame()
 		if (f == m_frame)
 			machine().video().save_active_screen_snapshots();
 	for (auto &pk : m_pokes)
-		if (pk.frame == m_frame)
+		if (group_frame(pk.group, pk.frame) == m_frame)
 			for (auto &c : m_ctx)
 			{
 				address_space &space = c.sys->maincpu().space(AS_PROGRAM);
@@ -1669,7 +1735,7 @@ void s2verify_state::on_frame()
 		}
 	}
 
-	if ((m_end_frame && m_frame >= m_end_frame) || (m_cfg.max_frames && m_frame >= m_cfg.max_frames))
+	if ((m_end_frame && m_frame >= group_frame(m_end_group, m_end_frame)) || (m_cfg.max_frames && m_frame >= m_cfg.max_frames))
 		finish_scenario();
 }
 
