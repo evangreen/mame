@@ -1415,7 +1415,17 @@ void s2verify_state::full_sync(const event &last)
 					address_space &space = c.sys->maincpu().space(AS_PROGRAM);
 					u32 addr = ep.p.addr;
 					if (ep.areg >= 0)
-						addr = (u32(c.sys->maincpu().state_int(M68K_A0 + ep.areg)) + addr) & 0xffffff;
+					{
+						auto &cpu = c.sys->maincpu();
+						u32 base = u32(cpu.state_int(M68K_A0 + ep.areg));
+						// Entered at a canonical C function: the register is one of its C arguments
+						// (cdecl on the stack: return address at SP, argument i at SP + 4 + 4i).
+						auto const &fi = m_db.functions[last.func];
+						s8 const arg = fi.canon_reg_arg[8 + ep.areg];
+						if (c.is_hyb && fi.canon_addr && (u32(cpu.state_int(STATE_GENPCBASE)) & 0xffffff) == fi.canon_addr && arg >= 0)
+							base = space.read_dword((u32(cpu.state_int(M68K_SP)) + 4 + 4 * arg) & 0xffffff);
+						addr = (base + addr) & 0xffffff;
+					}
 					if (ep.p.size == 1) space.write_byte(addr, ep.p.value);
 					else if (ep.p.size == 2) space.write_word(addr, ep.p.value);
 					else space.write_dword(addr, ep.p.value);

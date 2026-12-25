@@ -33,6 +33,7 @@ struct function_info
 	std::string impl_name;
 	u32 canon_addr = 0;         // hybrid: address of the canonical C function (direct C calls enter here)
 	std::string canon_name;
+	s8 canon_reg_arg[15] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };  // d0-a6 -> C argument index (shim spec)
 };
 
 struct ram_var

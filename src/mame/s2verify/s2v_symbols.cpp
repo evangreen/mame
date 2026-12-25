@@ -347,6 +347,17 @@ bool database::load_hyb(const std::string &path, std::string &err)
 			}
 			functions[it->second].canon_addr = addr;
 			functions[it->second].canon_name = str(r, "c_symbol");
+			if (r.HasMember("reg_args") && r["reg_args"].IsObject())
+				for (auto m = r["reg_args"].MemberBegin(); m != r["reg_args"].MemberEnd(); ++m)
+				{
+					std::string const reg = m->name.GetString();
+					if (reg.size() == 2 && (reg[0] == 'd' || reg[0] == 'a') && reg[1] >= '0' && reg[1] <= '7' && m->value.IsInt())
+					{
+						int const k = (reg[0] == 'a' ? 8 : 0) + (reg[1] - '0');
+						if (k < 15)
+							functions[it->second].canon_reg_arg[k] = s8(m->value.GetInt());
+					}
+				}
 		}
 	}
 	if (d.HasMember("new_code_region") && d["new_code_region"].IsArray() && d["new_code_region"].Size() == 2)
