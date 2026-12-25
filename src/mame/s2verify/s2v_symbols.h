@@ -59,6 +59,12 @@ struct contract
 	bool ccr_in = false;
 	bool ccr_out = true;
 	bool nosync = false;        // never report events for this function (e.g. inlined helpers)
+	// Cross-object leftovers ("leftover_in": {"a2": "FFFFFFFF", ...}): register bits this routine
+	// reads from whatever the previously dispatched routine left.  Compared at its entry through its
+	// original address even with "regs": "off" (when "leftovers" is on), so the threading of those
+	// values through canonical code is verified at every reader.
+	u32 leftover_in[15] = {};
+	bool has_leftover = false;
 };
 
 struct run_config
@@ -66,7 +72,8 @@ struct run_config
 	std::string base_dir;
 	std::string ref_rom, hyb_rom, syms, hyb, contracts, scenario, report, record;
 	std::string mode = "focused";          // focused | strict
-	bool compare_regs = true;              // "regs": "contract" (default) | "off" (canonical C: only the SR system byte)
+	bool compare_regs = true;
+	bool compare_leftovers = false;        // "leftovers": true: compare contracts' leftover_in at entries              // "regs": "contract" (default) | "off" (canonical C: only the SR system byte)
 	std::string arm_at = "EntryPoint";
 	std::string on_mismatch = "exit";      // exit | break | log
 	u32 stop_after_mismatches = 1;

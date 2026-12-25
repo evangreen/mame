@@ -1815,6 +1815,23 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 			u32 const rsr = u32(rc.state_int(M68K_SR)), hsr = u32(hc.state_int(M68K_SR));
 			if ((rsr & 0xff00) != (hsr & 0xff00))
 				add("REG", "sr (system byte)", 16, rsr, hsr);
+			// Cross-object leftovers: at the entry of a routine that reads them, entered through its
+			// original address (from register-file code: RunObject's dispatch, a legacy caller), the
+			// bits it reads must be what the original leaves there.
+			if (m_cfg.compare_leftovers && last.kind == EV_ENTRY && last.func >= 0)
+			{
+				const contract &k = m_db.contract_for(last.func);
+				u32 const hpc0 = u32(hc.state_int(STATE_GENPCBASE)) & 0xffffff;
+				if (k.has_leftover && hpc0 == m_db.functions[last.func].start)
+					for (int i = 0; i < 15; i++)
+						if (k.leftover_in[i])
+						{
+							u32 const a = u32(rc.state_int(M68K_D0 + i)) & k.leftover_in[i];
+							u32 const b = u32(hc.state_int(M68K_D0 + i)) & k.leftover_in[i];
+							if (a != b)
+								add("REG", reg_name(i) + " (leftover)", i, a, b);
+						}
+			}
 		}
 	}
 	else if (forwarding || (!m_first_sync && !skip_regs))

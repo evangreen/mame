@@ -149,6 +149,20 @@ contract parse_contract(const rapidjson::Value &v, const contract &base)
 	}
 	if (v.HasMember("nosync") && v["nosync"].IsBool())
 		c.nosync = v["nosync"].GetBool();
+	if (v.HasMember("leftover_in") && v["leftover_in"].IsObject())
+		for (auto m = v["leftover_in"].MemberBegin(); m != v["leftover_in"].MemberEnd(); ++m)
+		{
+			std::string const reg = m->name.GetString();
+			if (reg.size() == 2 && (reg[0] == 'd' || reg[0] == 'a') && reg[1] >= '0' && reg[1] <= '7' && m->value.IsString())
+			{
+				int const k = (reg[0] == 'a' ? 8 : 0) + (reg[1] - '0');
+				if (k < 15)
+				{
+					c.leftover_in[k] = u32(strtoul(m->value.GetString(), nullptr, 16));
+					c.has_leftover = true;
+				}
+			}
+		}
 	return c;
 }
 
@@ -599,6 +613,7 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 		}
 		cfg.compare_regs = regs == "contract";
 	}
+	if (d.HasMember("leftovers") && d["leftovers"].IsBool()) cfg.compare_leftovers = d["leftovers"].GetBool();
 	cfg.arm_at = str(d, "arm_at", "EntryPoint");
 	cfg.on_mismatch = str(d, "on_mismatch", "exit");
 	if (d.HasMember("stop_after_mismatches")) cfg.stop_after_mismatches = num(d["stop_after_mismatches"]);
