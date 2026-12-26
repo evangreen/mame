@@ -107,6 +107,7 @@ public:
 	std::vector<function_info> functions;          // sorted by start
 	std::unordered_map<u32, int> func_by_start;
 	std::unordered_map<u32, int> canon_by_addr;    // hybrid only: canonical C entry -> function
+	u32 leftover_cell = 0;                         // hybrid only: the C leftover-register record (side file leftover_cell)
 	std::map<u32, int> func_by_start_ordered;
 	std::vector<u32> idle_ref, idle_hyb;
 	std::vector<ram_var> ram;                      // sorted by addr

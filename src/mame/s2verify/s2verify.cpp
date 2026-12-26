@@ -210,6 +210,7 @@ private:
 		u32 regs[16], sr, pc, guard_pc, guard_sp;
 		int span_depth;
 		std::vector<u16> ram;
+		u8 leftover[16] = {};           // the hybrid's C leftover record (outside main RAM)
 		std::vector<frame_t> stack;
 	} m_inj_snap[2];
 	std::vector<u32> m_inj_bitmap;       // all instruction boundaries while checking a stub
@@ -2434,6 +2435,12 @@ bool s2verify_state::start_injection_if_due(int first, bool boundary_only)
 				sn.pc = u32(cpu.state_int(STATE_GENPCBASE));
 				auto const &c = m_ctx[s];
 				sn.ram.assign(c.sys->ram(), c.sys->ram() + 0x8000);
+				if (s == 1 && m_db.leftover_cell)
+				{
+					address_space &sp = cpu.space(AS_PROGRAM);
+					for (int i = 0; i < 16; i++)
+						sn.leftover[i] = sp.read_byte((m_db.leftover_cell + i) & 0xffffff);
+				}
 				if (in.until >= 0)
 				{
 					sn.stack = c.stack;
@@ -2522,6 +2529,12 @@ void s2verify_state::inject_restore(bool resume_game)
 		auto &cpu = c.sys->maincpu();
 		auto &sn = m_inj_snap[s];
 		std::copy(sn.ram.begin(), sn.ram.end(), c.sys->ram());
+		if (s == 1 && m_db.leftover_cell)
+		{
+			address_space &sp = cpu.space(AS_PROGRAM);
+			for (int i = 0; i < 16; i++)
+				sp.write_byte((m_db.leftover_cell + i) & 0xffffff, sn.leftover[i]);
+		}
 		std::fill(std::begin(c.dirty), std::end(c.dirty), ~u64(0));
 		for (int r = 0; r < 15; r++)
 			cpu.set_state_int(M68K_D0 + r, sn.regs[r]);

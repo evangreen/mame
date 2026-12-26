@@ -338,6 +338,8 @@ bool database::load_hyb(const std::string &path, std::string &err)
 			f.patch_len = r.HasMember("patch_len") ? num(r["patch_len"]) : 6;
 			f.body_reentry_ok = r.HasMember("body_reentry_ok") && r["body_reentry_ok"].IsBool() && r["body_reentry_ok"].GetBool();
 		}
+	if (d.HasMember("leftover_cell") && d["leftover_cell"].IsString())
+		leftover_cell = u32(strtoul(d["leftover_cell"].GetString(), nullptr, 16)) & 0xffffff;
 	// "canonical": [{"function": name, "c_symbol": sym, "c_addr": addr}]: functions whose C version is
 	// called directly from other C code; reaching c_addr in the hybrid is an entry of the function.
 	if (d.HasMember("canonical") && d["canonical"].IsArray())
