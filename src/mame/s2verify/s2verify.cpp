@@ -1816,21 +1816,40 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 			u32 const rsr = u32(rc.state_int(M68K_SR)), hsr = u32(hc.state_int(M68K_SR));
 			if ((rsr & 0xff00) != (hsr & 0xff00))
 				add("REG", "sr (system byte)", 16, rsr, hsr);
-			// Cross-object leftovers: at the entry of a routine that reads them, entered through its
-			// original address (from register-file code: RunObject's dispatch, a legacy caller), the
-			// bits it reads must be what the original leaves there.
+			// Cross-object leftovers: at the entry of a routine that reads them, the bits it reads must
+			// be what the original leaves there.  Entered through its original address (register-file
+			// code: a shim's caller, an injected call), the hybrid's registers hold them; entered at its
+			// canonical C function (c_addr: RunObjects' direct dispatch, a C caller), the C leftover
+			// record does (side file leftover_cell; include/s2/leftover.h struct cpu_leftovers: a2 at
+			// +0, d2 at +4, big-endian longs).  A register the record does not hold is not compared there.
 			if (m_cfg.compare_leftovers && last.kind == EV_ENTRY && last.func >= 0)
 			{
 				const contract &k = m_db.contract_for(last.func);
+				const function_info &f = m_db.functions[last.func];
 				u32 const hpc0 = u32(hc.state_int(STATE_GENPCBASE)) & 0xffffff;
-				if (k.has_leftover && hpc0 == m_db.functions[last.func].start)
+				bool const at_orig = hpc0 == f.start;
+				bool const at_canon = !at_orig && f.canon_addr && hpc0 == (f.canon_addr & 0xffffff) && m_db.leftover_cell;
+				if (k.has_leftover && (at_orig || at_canon))
 					for (int i = 0; i < 15; i++)
 						if (k.leftover_in[i])
 						{
+							u32 b;
+							if (at_orig)
+								b = u32(hc.state_int(M68K_D0 + i));
+							else
+							{
+								int const off = i == 8 + 2 ? 0 : i == 2 ? 4 : -1;
+								if (off < 0)
+									continue;
+								address_space &hs = hc.space(AS_PROGRAM);
+								b = 0;
+								for (int j = 0; j < 4; j++)
+									b = (b << 8) | hs.read_byte((m_db.leftover_cell + off + j) & 0xffffff);
+							}
 							u32 const a = u32(rc.state_int(M68K_D0 + i)) & k.leftover_in[i];
-							u32 const b = u32(hc.state_int(M68K_D0 + i)) & k.leftover_in[i];
+							b &= k.leftover_in[i];
 							if (a != b)
-								add("REG", reg_name(i) + " (leftover)", i, a, b);
+								add("REG", reg_name(i) + (at_orig ? " (leftover)" : " (leftover record)"), i, a, b);
 						}
 			}
 		}
