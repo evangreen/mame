@@ -159,6 +159,13 @@ private:
 	bool m_strict = false;
 	int m_arm_func = -1;
 	int m_vint_func = -1;
+	// native verification trace (config native_trace, NATIVE_PLAN.md N4): what a native build needs to
+	// replay this run and what it must match, all on the hybrid's side, positioned by the number of
+	// ENTRY/EXIT events the hybrid has produced
+	FILE *m_ntrace = nullptr;
+	u64 m_ntrace_ev = 0;
+	void ntrace_frame(sysctx &c);
+	void ntrace_poke(sysctx &c, u32 addr, int size, u32 value);
 	int m_hint_func = -1;
 	std::vector<bool> m_nosync;     // functions that never produce events (contract "nosync")
 	sysctx m_ctx[2];
@@ -724,6 +731,14 @@ void s2verify_state::install_taps(sysctx &c)
 			}));
 	c.taps.push_back(space.install_write_tap(0xd00000, 0xd0001f, "s2v_vdp2",
 			[&c] (offs_t, u16 &, u16) { c.vdp_dirty = true; }));
+	if (idx == 1 && m_ntrace)
+	{
+		auto io = [this] (offs_t offset, u16 &data, u16 mem_mask) {
+			fprintf(m_ntrace, "R %llu %06X %04X %04X\n", (unsigned long long)m_ntrace_ev, unsigned(offset & 0xffffff), mem_mask, data);
+		};
+		c.taps.push_back(space.install_read_tap(0xa00000, 0xa1ffff, "s2v_ntrace_io", io));
+		c.taps.push_back(space.install_read_tap(0xc00000, 0xc0001f, "s2v_ntrace_vdp", io));
+	}
 	c.taps.push_back(space.install_read_tap(0xc00004, 0xc00007, "s2v_vdp_status",
 			[&c] (offs_t, u16 &data, u16) { c.last_vdp_status = data; }));
 	if (idx == 1)
@@ -818,6 +833,13 @@ void s2verify_state::machine_start()
 		return -1;
 	};
 	m_arm_func = find_func(m_cfg.arm_at);
+	if (!m_cfg.native_trace.empty())
+	{
+		m_ntrace = fopen(m_cfg.native_trace.c_str(), "w");
+		if (!m_ntrace)
+			fatal_config("cannot write native_trace " + m_cfg.native_trace);
+		fprintf(m_ntrace, "# s2verify native trace: I irq, R io read, P poke, F frame (NATIVE_PLAN.md N4)\n");
+	}
 	if (m_arm_func < 0)
 		fatal_config("arm_at function '" + m_cfg.arm_at + "' is not in the function table");
 	m_vint_func = find_func("V_Int");
@@ -923,6 +945,8 @@ void s2verify_state::queue_event(sysctx &c, u8 kind, int func, u32 pc, u32 sp, b
 	e.seq = ++c.seq;
 	e.frame = m_frame;
 	c.queue.push_back(e);
+	if (m_ntrace && c.is_hyb && (kind == EV_ENTRY || kind == EV_EXIT))
+		m_ntrace_ev++;
 	if (m_tracing)
 		trace_note(&c == &m_ctx[0] ? 0 : 1, "E " + event_text(e));
 }
@@ -1005,6 +1029,8 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 	// V_Int's entry starts a new run explicitly.
 	if (c.is_hyb && fi == m_vint_func)
 		c.sys->maincpu().reset_free_run();
+	if (c.is_hyb && fi == m_vint_func && m_ntrace && c.armed)
+		ntrace_frame(c);
 	// A branch back to the start of the function we are already in, at the same stack depth, is a
 	// loop back-edge (e.g. NemDecRun's 'bra.s NemDecRun'), not a new call.  The same goes for the other
 	// entry points of the same routine (functions of one group, e.g. NemDecRun / NemDecRun_Resume).
@@ -1515,6 +1541,8 @@ void s2verify_state::full_sync(const event &last)
 					if (ep.p.size == 1) space.write_byte(addr, ep.p.value);
 					else if (ep.p.size == 2) space.write_word(addr, ep.p.value);
 					else space.write_dword(addr, ep.p.value);
+					if (c.is_hyb)
+						ntrace_poke(c, addr, ep.p.size, ep.p.value);
 				}
 	}
 
@@ -1560,8 +1588,40 @@ void s2verify_state::full_sync(const event &last)
 	resume(h);
 }
 
+static u64 ntrace_fnv(u64 h, u8 b) { return (h ^ b) * 0x100000001b3ULL; }
+
+// One line per V_Int entry of the hybrid: the frame, the event count, and FNV-1a hashes of RAM
+// (without the system stack, $FFFCC0-$FFFDFF, which the hybrid's C does not use), VRAM, CRAM, VSRAM.
+void s2verify_state::ntrace_frame(sysctx &c)
+{
+	u16 const *ram = c.sys->ram();
+	u64 hr = 0xcbf29ce484222325ULL, hv = hr, hc = hr, hs = hr;
+	for (u32 w = 0; w < 0x8000; w++)
+	{
+		u32 const a = w * 2;
+		if (a >= 0xfcc0 && a < 0xfe00)
+			continue;
+		hr = ntrace_fnv(ntrace_fnv(hr, ram[w] >> 8), ram[w] & 0xff);
+	}
+	auto const v = c.sys->vdp().get_verify_state();
+	for (u32 i = 0; i < v.vram_words; i++) hv = ntrace_fnv(ntrace_fnv(hv, v.vram[i] >> 8), v.vram[i] & 0xff);
+	for (u32 i = 0; i < v.cram_words; i++) hc = ntrace_fnv(ntrace_fnv(hc, v.cram[i] >> 8), v.cram[i] & 0xff);
+	for (u32 i = 0; i < v.vsram_words; i++) hs = ntrace_fnv(ntrace_fnv(hs, v.vsram[i] >> 8), v.vsram[i] & 0xff);
+	fprintf(m_ntrace, "F %u %llu %016llx %016llx %016llx %016llx\n", m_frame, (unsigned long long)m_ntrace_ev,
+			(unsigned long long)hr, (unsigned long long)hv, (unsigned long long)hc, (unsigned long long)hs);
+}
+
+void s2verify_state::ntrace_poke(sysctx &c, u32 addr, int size, u32 value)
+{
+	if (m_ntrace)
+		fprintf(m_ntrace, "P %llu %06X %d %X\n", (unsigned long long)m_ntrace_ev, unsigned(addr & 0xffffff), size, value);
+}
+
 void s2verify_state::take_irq_both(const event *last)
 {
+	if (m_ntrace)
+		fprintf(m_ntrace, "I %llu %d %s\n", (unsigned long long)m_ntrace_ev, m_ctx[1].sys->maincpu().acceptable_irq_level(),
+				!last ? "idle" : last->kind == EV_ENTRY ? "entry" : last->kind == EV_EXIT ? "exit" : last->kind == EV_IDLE ? "idle" : "other");
 	for (auto &c : m_ctx)
 	{
 		auto &cpu = c.sys->maincpu();
@@ -1751,6 +1811,8 @@ void s2verify_state::on_frame()
 				if (pk.size == 1) space.write_byte(pk.addr, pk.value);
 				else if (pk.size == 2) space.write_word(pk.addr, pk.value);
 				else space.write_dword(pk.addr, pk.value);
+				if (c.is_hyb)
+					ntrace_poke(c, pk.addr, pk.size, pk.value);
 			}
 
 	if (m_cfg.deep_compare_every_frames && (m_frame % m_cfg.deep_compare_every_frames) == 0)
@@ -2079,6 +2141,7 @@ void s2verify_state::finish(const std::string &status)
 	if (m_finished)
 		return;
 	m_finished = true;
+	if (m_ntrace) fflush(m_ntrace);
 	m_status = status;
 	write_profile();
 	m_out_status = status == "pass" ? 2 : 1;

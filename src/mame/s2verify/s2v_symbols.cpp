@@ -645,6 +645,7 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 	if (d.HasMember("trace_from_sync")) cfg.trace_from_sync = num(d["trace_from_sync"]);
 	cfg.trace_dir = str(d, "trace_dir").empty() ? "" : join_path(cfg.base_dir, str(d, "trace_dir"));
 	cfg.profile = str(d, "profile").empty() ? "" : join_path(cfg.base_dir, str(d, "profile"));
+	cfg.native_trace = str(d, "native_trace").empty() ? "" : join_path(cfg.base_dir, str(d, "native_trace"));
 	if (d.HasMember("trace_max_lines")) cfg.trace_max_lines = num(d["trace_max_lines"]);
 	if (d.HasMember("debug_probe_from")) cfg.debug_probe_from = num(d["debug_probe_from"]);
 	if (d.HasMember("debug_nogate") && d["debug_nogate"].IsBool()) cfg.debug_nogate = d["debug_nogate"].GetBool();
