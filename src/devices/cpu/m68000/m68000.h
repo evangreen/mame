@@ -89,6 +89,8 @@ public:
 	// them (a split instruction would lose its refund).  s2verify uses this for the hybrid ROM's C code
 	// so that its speed does not change the game's timing.  After 'limit' consecutive free
 	// instructions, time runs normally again (a runaway loop there cannot freeze the scheduler).
+	// a new frame: the run of free instructions that ends free time (hang protection) starts again
+	void reset_free_run() { m_free_run = 0; }
 	void set_free_region(offs_t lo, offs_t hi, u32 limit = 30000000) { m_free_lo = lo; m_free_hi = hi; m_free_active = hi > lo; m_free_limit = limit; m_free_prev = false; m_free_run = 0; }
 	u64 free_cycles() const { return m_free_cycles; }
 	// Charge the current instruction 'n' cycles if it is a free one (a polling loop in free code reading

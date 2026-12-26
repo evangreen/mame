@@ -38,7 +38,7 @@ namespace {
 
 using namespace s2v;
 
-enum : u8 { F_START = 1, F_IDLE = 2, F_BODY = 4, F_COVER = 8, F_SENTINEL = 16 };
+enum : u8 { F_START = 1, F_IDLE = 2, F_BODY = 4, F_COVER = 8, F_SENTINEL = 16, F_FORBID = 32 };
 
 // Return address used for injected calls: an unused, never-executed ROM word in both images.
 constexpr u32 INJECT_SENTINEL = 0x3FFFF0;
@@ -100,6 +100,7 @@ struct sysctx
 	std::vector<memory_passthrough_handler> taps;
 	std::unordered_map<u32, u32> coverage;
 	bool bypass = false;
+	bool forbidden = false;             // hyb fetched an instruction in an exec_forbidden region
 	u32 bypass_pc = 0;
 	u32 starve = 0;
 	u32 guard_pc = ~0U, guard_sp = 0;   // suppress re-entry after an interrupt taken at an entry boundary
@@ -661,8 +662,17 @@ void s2verify_state::build_maps(sysctx &c, bool hyb)
 				set(a, hyb ? F_BODY : F_COVER);
 	}
 	if (hyb)
+	{
 		for (auto const &ca : m_db.canon_by_addr)
 			set(ca.first, F_START);
+		for (auto const &ie : m_db.impl_entry)
+			set(ie.first, F_START);
+	}
+	// pure layout: no instruction of the original image (or of the hybrid's copy of it) may run at all
+	if (hyb)
+		for (auto const &r : m_db.exec_forbidden)
+			for (u32 a = r.first & ~1U; a < r.second; a += 2)
+				set(a, F_FORBID);
 	for (u32 a : hyb ? m_db.idle_hyb : m_db.idle_ref)
 		set(a, F_IDLE);
 	set(INJECT_SENTINEL, F_SENTINEL);
@@ -973,6 +983,8 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 	bool via_canon = false;
 	if (auto it = m_db.func_by_start.find(pc); it != m_db.func_by_start.end())
 		fi = it->second;
+	else if (auto ie = m_db.impl_entry.find(pc); c.is_hyb && ie != m_db.impl_entry.end())
+		fi = ie->second;
 	else if (c.is_hyb)
 	{
 		auto ct = m_db.canon_by_addr.find(pc);
@@ -987,6 +999,12 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 	}
 	else
 		return false;
+	// Free time (zero_time_c) ends after a long run of free instructions with nothing else in between
+	// (hang protection).  In the hybrid layout the patched original entry of V_Int, run every frame,
+	// ended each run; with no patches (pure layout) the hybrid never leaves the free region, so
+	// V_Int's entry starts a new run explicitly.
+	if (c.is_hyb && fi == m_vint_func)
+		c.sys->maincpu().reset_free_run();
 	// A branch back to the start of the function we are already in, at the same stack depth, is a
 	// loop back-edge (e.g. NemDecRun's 'bra.s NemDecRun'), not a new call.  The same goes for the other
 	// entry points of the same routine (functions of one group, e.g. NemDecRun / NemDecRun_Resume).
@@ -1101,6 +1119,13 @@ bool s2verify_state::on_boundary(int idx, offs_t pc, u16 prev_op)
 	if ((f & F_BODY) && c.armed)
 	{
 		c.bypass = true;
+		c.bypass_pc = pc;
+		want_stop = true;
+	}
+	if (f & F_FORBID)
+	{
+		// (armed or not: in the pure layout nothing of the original may run, the boot included)
+		c.forbidden = true;
 		c.bypass_pc = pc;
 		want_stop = true;
 	}
@@ -1287,6 +1312,15 @@ TIMER_CALLBACK_MEMBER(s2verify_state::process)
 			return;
 		resume(r);
 		resume(h);
+		return;
+	}
+	if (h.forbidden)
+	{
+		int f = m_db.function_containing(h.bypass_pc);
+		mismatch("FORBIDDEN_EXEC", util::string_format("hyb fetched an instruction at %s, in a region where no original "
+				"code may run (side file exec_forbidden: the pure layout); inside %s. Stack: %s",
+				m_db.describe_rom(h.bypass_pc, false), func_name(f),
+				h.stack.empty() ? "(empty)" : stack_names(h)[0]), {}, 0);
 		return;
 	}
 	if (h.bypass || r.bypass)
@@ -2304,7 +2338,9 @@ bool s2verify_state::trap_boundary(int idx, u32 pc, u16 prev_op, u32 sp)
 	{
 		if (!step && pc == m_trap_pc)
 			return false;
-		if (step == 1 && pc == fn.start && prev_op == TRAP_OP && sp == m_trap_sp - 6)
+		// (pure layout: the TRAP #0 vector points at the hybrid's ErrorTrap wrapper itself)
+		u32 const entry = c.is_hyb && m_db.no_patches ? fn.impl_addr : fn.start;
+		if (step == 1 && pc == entry && prev_op == TRAP_OP && sp == m_trap_sp - 6)
 		{
 			stop(c);
 			return true;
@@ -2327,7 +2363,7 @@ bool s2verify_state::trap_boundary(int idx, u32 pc, u16 prev_op, u32 sp)
 	{
 		// The normal patched entry must jump to its wrapper. Follow only that wrapper's
 		// prologue, and identify ErrorTrap_c by its actual JSR from the wrapper into C.
-		if (!step && (pc != fn.impl_addr || prev_op != 0x4ef9))
+		if (!step && !m_db.no_patches && (pc != fn.impl_addr || prev_op != 0x4ef9))
 			return trap_error(util::string_format("hyb ErrorTrap did not jump to its C wrapper: PC $%06X", pc));
 		if (step < 32 && pc >= fn.impl_addr && pc < m_trap_wrapper_end)
 			return false;
@@ -2358,7 +2394,8 @@ void s2verify_state::compare_trap_entry()
 		u32 const sp = u32(cpu.state_int(M68K_SP)) & 0xffffff;
 		u32 const vector = space.read_dword(TRAP_VECTOR), saved_pc = space.read_dword(sp + 2);
 		u16 const sr = u16(cpu.state_int(M68K_SR)), saved_sr = space.read_word(sp);
-		if (vector != fn.start || saved_pc != m_trap_pc + 2 || saved_sr != TRAP_SR || sr != TRAP_SR)
+		u32 const want_vector = c.is_hyb && m_db.no_patches ? fn.impl_addr : fn.start;   // (pure layout: the wrapper)
+		if (vector != want_vector || saved_pc != m_trap_pc + 2 || saved_sr != TRAP_SR || sr != TRAP_SR)
 		{
 			mismatch("ERROR_TRAP", util::string_format("%s bad TRAP #0 frame: vector $%08X, SR $%04X, saved SR $%04X, saved PC $%08X",
 					c.name, vector, sr, saved_sr, saved_pc), {}, 0);
@@ -2527,7 +2564,8 @@ void s2verify_state::inject_one()
 		u32 const sp = sn.regs[15] - 4;
 		space.write_dword(sp & 0xffffff, INJECT_SENTINEL);   // return address
 		cpu.set_state_int(M68K_SP, sp);
-		cpu.set_state_int(STATE_GENPCBASE, fn.start);
+		// pure layout: the hybrid's original entry is not patched, so enter the replacement itself
+		cpu.set_state_int(STATE_GENPCBASE, c.is_hyb && m_db.no_patches && fn.replaced ? fn.impl_addr : fn.start);
 		m_inj_steps[s] = 0;
 		cpu.clear_boundary_skip();
 		c.at_sentinel = false;

@@ -120,6 +120,10 @@ public:
 	u32 object_ram_base = 0, object_ram_end = 0, object_size = 0x40;
 	u32 new_code_start = 0, new_code_end = 0;
 	u32 cstack_start = 0, cstack_end = 0;          // private C stack (24-bit, end exclusive), not compared
+	std::unordered_map<u32, int> impl_entry;       // pure layout: a replacement's thunk (impl_addr) -> function
+	bool no_patches = false;                       // hybrid only: no original entry is patched (pure layout):
+	                                               // injected calls enter the replacement at impl_addr
+	std::vector<std::pair<u32, u32>> exec_forbidden; // hybrid only: [start, end) where no instruction may run
 	std::string rom_sha1, hyb_rom_sha1, base_rom_sha1;
 	std::unordered_map<std::string, contract> contracts;
 	contract default_contract;

@@ -386,6 +386,19 @@ bool database::load_hyb(const std::string &path, std::string &err)
 		cstack_start = num(d["c_stack"][0]) & 0xffffff;
 		cstack_end = (num(d["c_stack"][1]) & 0xffffff) + 1;
 	}
+	if (d.HasMember("no_patches") && d["no_patches"].IsBool())
+		no_patches = d["no_patches"].GetBool();
+	// With no patched original entries, the vectors and injected calls enter a replacement at its thunk:
+	// that entry is the function's entry (the canonical C entry it then calls folds into it, as it folds
+	// into the patched original entry of the hybrid layout).
+	if (no_patches)
+		for (int i = 0; i < int(functions.size()); i++)
+			if (functions[i].replaced && functions[i].impl_addr)
+				impl_entry[functions[i].impl_addr & 0xffffff] = i;
+	if (d.HasMember("exec_forbidden") && d["exec_forbidden"].IsArray())
+		for (auto &r : d["exec_forbidden"].GetArray())
+			if (r.IsArray() && r.Size() == 2)
+				exec_forbidden.emplace_back(num(r[0]) & 0xffffff, (num(r[1]) & 0xffffff) + 1);
 	idle_hyb = idle_ref;
 	if (d.HasMember("idle_points"))
 		for (auto &ip : d["idle_points"].GetArray())
