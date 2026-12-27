@@ -17,6 +17,8 @@
 
 #include "emu.h"
 
+#include <csignal>
+
 #include "s2v_mdsys.h"
 #include "s2v_symbols.h"
 
@@ -835,6 +837,7 @@ void s2verify_state::machine_start()
 	m_arm_func = find_func(m_cfg.arm_at);
 	if (!m_cfg.native_trace.empty())
 	{
+		signal(SIGPIPE, SIG_IGN);   // a live reader that stops reading must not stop the comparison
 		m_ntrace = fopen(m_cfg.native_trace.c_str(), "w");
 		if (!m_ntrace)
 			fatal_config("cannot write native_trace " + m_cfg.native_trace);
@@ -1609,6 +1612,7 @@ void s2verify_state::ntrace_frame(sysctx &c)
 	for (u32 i = 0; i < v.vsram_words; i++) hs = ntrace_fnv(ntrace_fnv(hs, v.vsram[i] >> 8), v.vsram[i] & 0xff);
 	fprintf(m_ntrace, "F %u %llu %016llx %016llx %016llx %016llx\n", m_frame, (unsigned long long)m_ntrace_ev,
 			(unsigned long long)hr, (unsigned long long)hv, (unsigned long long)hc, (unsigned long long)hs);
+	fflush(m_ntrace);   // (a pipe read live by the native verifier: sonic2c tools/s2v_live.py)
 }
 
 void s2verify_state::ntrace_poke(sysctx &c, u32 addr, int size, u32 value)
