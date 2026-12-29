@@ -747,11 +747,14 @@ void s2verify_state::install_taps(sysctx &c)
 			[&c] (offs_t, u16 &data, u16) { c.last_vdp_status = data; }));
 	if (idx == 1)
 	{
-		// Polling a status register (VDP status, H/V counter, Z80 bus grant) from the hybrid's free C
+		// Polling a status register (VDP status, H/V counter, Z80 bus grant, YM2612 status) from the hybrid's free C
 		// code: charge the reading instruction a poll iteration's cycles so that emulated time passes.
 		auto charge = [&c] (offs_t, u16 &, u16) { c.sys->maincpu().charge_cycles(28); };
 		c.taps.push_back(space.install_read_tap(0xc00004, 0xc0000f, "s2v_poll_vdp", charge));
 		c.taps.push_back(space.install_read_tap(0xa11100, 0xa11101, "s2v_poll_z80", charge));
+		// The YM2612 status (busy flag), which Sonic 1's 68000 sound driver polls before every register
+		// write (WriteFMI: btst #7,(ym2612_a0).l)
+		c.taps.push_back(space.install_read_tap(0xa04000, 0xa04003, "s2v_poll_ym", charge));
 	}
 }
 
