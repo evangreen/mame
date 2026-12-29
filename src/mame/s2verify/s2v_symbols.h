@@ -105,6 +105,12 @@ struct run_config
 	// flags of whatever a0 the interrupted code held (LEFTOVER_REGISTERS.md: out of scope for
 	// canonical C).  Off unless the run config lists ranges.
 	std::vector<range> vram_tile0_flip;
+	// ... and only while the reference's game mode byte (RAM offset, masked) is one of these values
+	// (empty: always).  Sonic 1: v_gamemode & $7F in {demo $08, level $0C, ending $18}, the modes that
+	// draw levels.
+	u32 vram_tile0_flip_mode_addr = 0;
+	u8 vram_tile0_flip_mode_mask = 0xff;
+	std::vector<u8> vram_tile0_flip_modes;
 };
 
 class database

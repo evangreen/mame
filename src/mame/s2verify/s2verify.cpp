@@ -2084,7 +2084,15 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 			{
 				u16 const x = vr.vram[i], y = vh.vram[i];
 				bool tolerated = false;
-				if (!(x & 0x07ff) && !(y & 0x07ff) && !((x ^ y) & ~0x1800))
+				bool mode_ok = m_cfg.vram_tile0_flip_modes.empty();
+				if (!mode_ok)
+				{
+					u32 const a = m_cfg.vram_tile0_flip_mode_addr;
+					u8 const mode = u8((a & 1 ? rr[a >> 1] & 0xff : rr[a >> 1] >> 8) & m_cfg.vram_tile0_flip_mode_mask);
+					for (u8 v : m_cfg.vram_tile0_flip_modes)
+						mode_ok |= mode == v;
+				}
+				if (mode_ok && !(x & 0x07ff) && !(y & 0x07ff) && !((x ^ y) & ~0x1800))
 					for (auto &g : m_cfg.vram_tile0_flip)
 						if (i * 2 >= g.start && i * 2 < g.end)
 							tolerated = true;

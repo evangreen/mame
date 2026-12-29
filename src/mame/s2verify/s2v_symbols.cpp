@@ -673,6 +673,14 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 			rg.end = num(r["end"]) & 0x1ffff;
 			cfg.vram_tile0_flip.push_back(rg);
 		}
+	if (d.HasMember("vram_tile0_flip_gamemode") && d["vram_tile0_flip_gamemode"].IsObject())
+	{
+		auto const &g = d["vram_tile0_flip_gamemode"];
+		cfg.vram_tile0_flip_mode_addr = num(g["addr"]) & 0xffff;
+		if (g.HasMember("mask")) cfg.vram_tile0_flip_mode_mask = u8(num(g["mask"]));
+		for (auto &v : g["values"].GetArray())
+			cfg.vram_tile0_flip_modes.push_back(u8(num(v)));
+	}
 	if (cfg.mode != "focused" && cfg.mode != "strict")
 	{
 		err = "mode must be 'focused' or 'strict'";
