@@ -211,6 +211,8 @@ bool database::load_syms(const std::string &path, std::string &err)
 	if (!parse_json(path, d, err))
 		return false;
 	rom_sha1 = str(d, "rom_sha1");
+	vint_name = str(d, "vint", "V_Int");
+	hint_name = str(d, "hint", "H_Int");
 	functions.clear();
 	if (d.HasMember("functions"))
 		for (auto &f : d["functions"].GetArray())

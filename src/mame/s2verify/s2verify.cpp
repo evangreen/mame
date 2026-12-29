@@ -845,10 +845,10 @@ void s2verify_state::machine_start()
 	}
 	if (m_arm_func < 0)
 		fatal_config("arm_at function '" + m_cfg.arm_at + "' is not in the function table");
-	m_vint_func = find_func("V_Int");
-	m_hint_func = find_func("H_Int");
+	m_vint_func = find_func(m_db.vint_name);
+	m_hint_func = find_func(m_db.hint_name);
 	if (m_vint_func < 0)
-		fatal_config("V_Int is not in the function table");
+		fatal_config(m_db.vint_name + " (the vertical interrupt handler) is not in the function table");
 	for (auto &n : m_expect_reached)
 		if (find_func(n) < 0)
 			fatal_config("expect_reached: unknown function " + n);

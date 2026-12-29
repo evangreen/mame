@@ -126,6 +126,7 @@ public:
 	                                               // injected calls enter the replacement at impl_addr
 	std::vector<std::pair<u32, u32>> exec_forbidden; // hybrid only: [start, end) where no instruction may run
 	std::string rom_sha1, hyb_rom_sha1, base_rom_sha1;
+	std::string vint_name = "V_Int", hint_name = "H_Int";   // the interrupt handlers (syms "vint"/"hint": Sonic 1 calls them VBlank/HBlank)
 	std::unordered_map<std::string, contract> contracts;
 	contract default_contract;
 	bool have_hyb = false;
