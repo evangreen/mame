@@ -754,7 +754,10 @@ void s2verify_state::install_taps(sysctx &c)
 		c.taps.push_back(space.install_read_tap(0xa11100, 0xa11101, "s2v_poll_z80", charge));
 		// The YM2612 status (busy flag), which Sonic 1's 68000 sound driver polls before every register
 		// write (WriteFMI: btst #7,(ym2612_a0).l)
-		c.taps.push_back(space.install_read_tap(0xa04000, 0xa04003, "s2v_poll_ym", charge));
+		// The busy flag only paces the writes (the YM2612 takes a write at any time; its registers end
+		// up the same), and in zero-time C it would never clear, so free code reads it as ready.
+		c.taps.push_back(space.install_read_tap(0xa04000, 0xa04003, "s2v_poll_ym",
+				[&c] (offs_t, u16 &data, u16) { data &= ~0x8080; c.sys->maincpu().charge_cycles(28); }));
 	}
 }
 
