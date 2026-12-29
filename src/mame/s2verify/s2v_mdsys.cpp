@@ -68,11 +68,16 @@ void s2v_mdsys_device::ym_write(offs_t offset, u8 data)
 		m_ymsnd->write(offset, data);
 }
 
+static FILE *s2v_z80trace();
+
 u16 s2v_mdsys_device::read_z80_ram(offs_t offset, u16 mem_mask)
 {
-	if (!m_z80_has_bus && !m_z80_is_reset)
-		return m_z80ram[(offset << 1) ^ 1] | (m_z80ram[offset << 1] << 8);
-	return open_bus16();
+	u16 const v = (!m_z80_has_bus && !m_z80_is_reset) ? u16(m_z80ram[(offset << 1) ^ 1] | (m_z80ram[offset << 1] << 8)) : open_bus16();
+	if (FILE *f = s2v_z80trace())
+		if (!machine().side_effects_disabled())
+			fprintf(f, "%s z80ram_r %04X = %04X bus=%d t=%s z80pc=%04x z80cyc=%llu\n", tag(), unsigned(offset << 1), v, m_z80_has_bus,
+					machine().time().as_string(12), unsigned(m_z80snd->pc()), (unsigned long long)m_z80snd->total_cycles());
+	return v;
 }
 
 void s2v_mdsys_device::write_z80_ram(offs_t offset, u16 data, u16 mem_mask)
@@ -92,7 +97,7 @@ u16 s2v_mdsys_device::check_z80_bus(offs_t offset, u16 mem_mask)
 {
 	// Unused bits read back as open bus (deterministic per system).
 	u16 const next = open_bus16();
-	bool const busy = m_z80_has_bus || m_z80_is_reset;
+	bool const busy = m_z80_has_bus || m_z80_is_reset || (m_honest_busack && !m_z80snd->busack_r());
 	if (!ACCESSING_BITS_0_7)
 		return busy ? (next | 0x0100) : (next & 0xfeff);
 	else if (!ACCESSING_BITS_8_15)

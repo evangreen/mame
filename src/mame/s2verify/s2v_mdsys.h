@@ -62,6 +62,9 @@ public:
 	// first; if it returns true the write is held until apply_pending_io().
 	using io_defer_func = std::function<bool (s2v_mdsys_device &, int reg, u16 data, u16 mem_mask)>;
 	void set_io_defer_callback(io_defer_func cb) { m_io_defer = std::move(cb); }
+	// The bus grant bit ($A11100) reads 'granted' only once the Z80 has acknowledged (BUSACK, at the end of
+	// its current instruction), as on hardware; otherwise at once (Sonic 2's runs keep the old behaviour)
+	void set_honest_busack(bool on) { m_honest_busack = on; }
 	bool has_pending_io() const { return m_pending_io_valid; }
 	void apply_pending_io();
 
@@ -88,6 +91,7 @@ private:
 	emu_timer *m_z80_run_timer;
 	u8 m_z80_is_reset;
 	u8 m_z80_has_bus;
+	bool m_honest_busack = false;
 	u32 m_z80_bank_addr;
 	u8 m_pad[2];
 	u8 m_ioport_th[3];

@@ -880,6 +880,7 @@ void s2verify_state::machine_start()
 			// the hybrid's new code (side file new_code_region: $100000 for Sonic 2, $80000 for Sonic 1's
 			// 512 KB image) up to the end of cartridge space (ROM copy, C stack)
 			c.sys->maincpu().set_free_region(m_db.new_code_start ? m_db.new_code_start : 0x100000, 0x400000, m_cfg.free_limit);
+		c.sys->set_honest_busack(m_cfg.z80_busack);
 		c.sys->set_irq_changed_callback([this] (s2v_mdsys_device &s) { irq_changed(s); });
 		c.sys->set_io_defer_callback([this, i] (s2v_mdsys_device &, int reg, u16 data, u16 mask) { return io_defer(i, reg, data, mask); });
 	}

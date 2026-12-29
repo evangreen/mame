@@ -81,6 +81,7 @@ struct run_config
 	u32 deep_compare_every_frames = 1;
 	u32 starvation_frames = 3;
 	bool zero_time_c = true;
+	bool z80_busack = false;               // the bus grant bit waits for the Z80's BUSACK (s2v_mdsys set_honest_busack)
 	u32 free_limit = 30000000;             // consecutive free (zero-time) instructions before time runs again (hang protection)
 	u32 hang_frames = 600;                 // one system waiting this many frames (1/60 s) for the other = HANG
 	bool starvation_is_error = false;
