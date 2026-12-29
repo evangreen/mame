@@ -751,13 +751,22 @@ void s2verify_state::install_taps(sysctx &c)
 		// code: charge the reading instruction a poll iteration's cycles so that emulated time passes.
 		auto charge = [&c] (offs_t, u16 &, u16) { c.sys->maincpu().charge_cycles(28); };
 		c.taps.push_back(space.install_read_tap(0xc00004, 0xc0000f, "s2v_poll_vdp", charge));
-		c.taps.push_back(space.install_read_tap(0xa11100, 0xa11101, "s2v_poll_z80", charge));
+		// The Z80 bus grant: while the grant is pending (honest BUSACK: the Z80 must finish its instruction),
+		// end the hybrid's timeslice as well, so the Z80 runs now instead of when the free-running 68000's
+		// boosted slice ends (UpdateMusic's StopZ80 cost 8.6 ms of emulated time, and the reference lost
+		// every other VBlank waiting for the hybrid at the next sync point).
+		c.taps.push_back(space.install_read_tap(0xa11100, 0xa11101, "s2v_poll_z80",
+				[&c] (offs_t, u16 &data, u16 mem_mask) {
+					c.sys->maincpu().charge_cycles(28);
+					if (data & (ACCESSING_BITS_8_15 ? 0x0100 : 0x0001))
+						c.sys->maincpu().abort_timeslice();
+				}));
 		// The YM2612 status (busy flag), which Sonic 1's 68000 sound driver polls before every register
 		// write (WriteFMI: btst #7,(ym2612_a0).l)
 		// The busy flag only paces the writes (the YM2612 takes a write at any time; its registers end
 		// up the same), and in zero-time C it would never clear, so free code reads it as ready.
 		c.taps.push_back(space.install_read_tap(0xa04000, 0xa04003, "s2v_poll_ym",
-				[&c] (offs_t, u16 &data, u16) { data &= ~0x8080; c.sys->maincpu().charge_cycles(28); }));
+				[] (offs_t, u16 &data, u16) { data &= ~0x8080; }));
 	}
 }
 
@@ -1050,7 +1059,7 @@ bool s2verify_state::enter(sysctx &c, u32 pc, u32 sp)
 	// entry points of the same routine (functions of one group, e.g. NemDecRun / NemDecRun_Resume).
 	if (!c.stack.empty() && c.stack.back().entry_sp == sp && m_db.functions[c.stack.back().func].group == m_db.functions[fi].group)
 		return false;
-	bool const replaced = m_db.functions[fi].replaced || via_canon;
+	bool const replaced = m_db.functions[fi].replaced || via_canon || m_cfg.gate_all;
 	bool const was_in_span = c.span_depth > 0;
 	if (m_profiling && &c == &m_ctx[0])
 	{

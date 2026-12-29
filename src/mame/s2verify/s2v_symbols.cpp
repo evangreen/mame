@@ -639,6 +639,7 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 	if (d.HasMember("hang_frames")) cfg.hang_frames = num(d["hang_frames"]);
 	if (d.HasMember("zero_time_c") && d["zero_time_c"].IsBool()) cfg.zero_time_c = d["zero_time_c"].GetBool();
 	if (d.HasMember("z80_busack") && d["z80_busack"].IsBool()) cfg.z80_busack = d["z80_busack"].GetBool();
+	if (d.HasMember("gate_all") && d["gate_all"].IsBool()) cfg.gate_all = d["gate_all"].GetBool();
 	if (d.HasMember("free_limit") && d["free_limit"].IsNumber()) cfg.free_limit = u32(d["free_limit"].GetDouble());
 	if (d.HasMember("starvation_frames")) cfg.starvation_frames = num(d["starvation_frames"]);
 	if (d.HasMember("starvation_is_error") && d["starvation_is_error"].IsBool()) cfg.starvation_is_error = d["starvation_is_error"].GetBool();
