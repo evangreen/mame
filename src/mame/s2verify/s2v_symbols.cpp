@@ -664,6 +664,15 @@ bool load_config(const std::string &path, run_config &cfg, std::string &err)
 			rg.end = num(r["end"]) & 0xffffff;
 			cfg.extra_ignore.push_back(rg);
 		}
+	if (d.HasMember("vram_tile0_flip"))
+		for (auto &r : d["vram_tile0_flip"].GetArray())
+		{
+			range rg;
+			rg.name = "vram_tile0_flip";
+			rg.start = num(r["start"]) & 0xffff;
+			rg.end = num(r["end"]) & 0x1ffff;
+			cfg.vram_tile0_flip.push_back(rg);
+		}
 	if (cfg.mode != "focused" && cfg.mode != "strict")
 	{
 		err = "mode must be 'focused' or 'strict'";

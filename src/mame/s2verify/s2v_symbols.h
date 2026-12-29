@@ -100,6 +100,11 @@ struct run_config
 	std::string native_trace;              // write the hybrid's interrupt points, I/O reads, pokes and per-frame hashes here (native verification, NATIVE_PLAN.md N4)
 	std::string profile;                   // profile mode: write per-function statistics (reference) here              // debugging aid: report every event from this frame on             // debugging aid: strict events but natural interrupts             // print every rendezvous to the console
 	std::vector<range> extra_ignore;
+	// VRAM ranges (plane name tables) where two words that both name tile 0 and differ only in the
+	// flip bits (11-12) compare equal: Sonic 1 draws a chunk-0 block from an interrupt with the flip
+	// flags of whatever a0 the interrupted code held (LEFTOVER_REGISTERS.md: out of scope for
+	// canonical C).  Off unless the run config lists ranges.
+	std::vector<range> vram_tile0_flip;
 };
 
 class database

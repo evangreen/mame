@@ -2081,7 +2081,16 @@ bool s2verify_state::compare_state(const event &last, std::vector<diff_entry> &d
 	{
 		for (u32 i = 0; i < vr.vram_words; i++)
 			if (vr.vram[i] != vh.vram[i])
-				add("VRAM", m_db.describe_vram(i * 2), i * 2, vr.vram[i], vh.vram[i]);
+			{
+				u16 const x = vr.vram[i], y = vh.vram[i];
+				bool tolerated = false;
+				if (!(x & 0x07ff) && !(y & 0x07ff) && !((x ^ y) & ~0x1800))
+					for (auto &g : m_cfg.vram_tile0_flip)
+						if (i * 2 >= g.start && i * 2 < g.end)
+							tolerated = true;
+				if (!tolerated)
+					add("VRAM", m_db.describe_vram(i * 2), i * 2, x, y);
+			}
 		for (u32 i = 0; i < vr.cram_words; i++)
 			if (vr.cram[i] != vh.cram[i])
 				add("CRAM", util::string_format("palette line %u color %u", i / 16, i % 16), i * 2, vr.cram[i], vh.cram[i]);
