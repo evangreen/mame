@@ -95,6 +95,7 @@ struct sysctx
 	std::deque<event> history;
 	bool armed = false;
 	bool stopped = false;
+	bool eating = false;        // stopped for long: suspended with eatcycles, so its local time keeps up (see watchdog)
 	attotime arrival;
 	u64 seq = 0;
 	u64 dirty[16] = {};                 // 1024 blocks of 64 bytes
@@ -256,6 +257,7 @@ private:
 	std::map<std::string, double> m_waitstats[2];
 	bool m_waitstats_on = getenv("S2V_WAITSTATS") != nullptr;
 	FILE *m_rdvlog = getenv("S2V_RDVLOG") ? fopen(getenv("S2V_RDVLOG"), "w") : nullptr;
+	u32 m_rdvlog_from = getenv("S2V_RDVLOG_FROM") ? u32(atoi(getenv("S2V_RDVLOG_FROM"))) : 1301;   // first frame logged
 	int m_rdvlog_n = 0;
 	int m_last_stopper = -1;
 	bool m_cstack_violation = false;
@@ -872,7 +874,9 @@ void s2verify_state::machine_start()
 		install_taps(c);
 		set_boundary_map(i, false);
 		if (c.is_hyb && m_cfg.zero_time_c)
-			c.sys->maincpu().set_free_region(0x100000, 0x400000);
+			// the hybrid's new code (side file new_code_region: $100000 for Sonic 2, $80000 for Sonic 1's
+			// 512 KB image) up to the end of cartridge space (ROM copy, C stack)
+			c.sys->maincpu().set_free_region(m_db.new_code_start ? m_db.new_code_start : 0x100000, 0x400000, m_cfg.free_limit);
 		c.sys->set_irq_changed_callback([this] (s2v_mdsys_device &s) { irq_changed(s); });
 		c.sys->set_io_defer_callback([this, i] (s2v_mdsys_device &, int reg, u16 data, u16 mask) { return io_defer(i, reg, data, mask); });
 	}
@@ -1201,8 +1205,13 @@ void s2verify_state::stop(sysctx &c)
 		// timeslice; both Z80s then end at the same instruction boundary and both 68000s at the same
 		// cycle (the last 68000 cycle at or before t).
 		attotime t = std::max(m_ctx[0].sys->maincpu().local_time(), m_ctx[1].sys->maincpu().local_time());
-		t = std::max(t, std::max(m_ctx[0].sys->z80().local_time(), m_ctx[1].sys->z80().local_time()));
-		if (m_rdvlog && m_rdvlog_n < 400 && m_frame > 1300)
+		// A suspended Z80 (held in reset, or its bus taken) runs no instructions, and MAME may have moved
+		// its local time to the end of a long idle timeslice (seconds ahead when both 68000s waited);
+		// only a running Z80 can have run ahead.
+		for (auto &cc : m_ctx)
+			if (!cc.sys->z80().suspended(SUSPEND_ANY_REASON))
+				t = std::max(t, cc.sys->z80().local_time());
+		if (m_rdvlog && m_rdvlog_n < 400 && m_frame >= m_rdvlog_from)
 		{
 			m_rdvlog_n++;
 			auto ev = [] (sysctx &cc, s2verify_state *self) { return cc.queue.empty() ? std::string("-") : self->event_text(cc.queue.back()); };
@@ -1253,6 +1262,7 @@ void s2verify_state::resume(sysctx &c)
 	if (c.at_sentinel)
 		return; // returned from an injected call: wait for the other system
 	c.stopped = false;
+	c.eating = false;
 	equalize();
 	c.sys->maincpu().resume(SUSPEND_REASON_HALT);
 }
@@ -1693,6 +1703,17 @@ TIMER_CALLBACK_MEMBER(s2verify_state::watchdog)
 {
 	if (m_finished || m_halted || !m_enabled || m_trap_phase == TRAP_ENTER || m_trap_phase == TRAP_RUN)
 		return; // ErrorTrap has its own bounded entry and execution checks.
+	// A 68000 stopped at a rendezvous keeps its local time (it resumes at the rendezvous time exactly).
+	// MAME's scheduler only handles a CPU that lags the timeslice target by less than a second (its
+	// delta arithmetic drops whole seconds), so a CPU that waits for long (the other system running a
+	// long loop: Sonic 1's PlaySegaSound busy-waits 1.6 s while the hybrid's C is done at once) eats
+	// cycles from then on.  Both systems still resume at the same rendezvous time.
+	for (auto &c : m_ctx)
+		if (c.stopped && !c.eating && !c.bypass && machine().time() > c.arrival + attotime::from_msec(100))
+		{
+			c.sys->maincpu().suspend(SUSPEND_REASON_HALT, true);
+			c.eating = true;
+		}
 	if (m_parked)
 	{
 		if (++m_parked_checks > m_cfg.starvation_frames * 2)
