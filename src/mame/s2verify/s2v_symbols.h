@@ -98,6 +98,7 @@ struct run_config
 	std::string trace_dir;
 	u64 trace_max_lines = 4000000;
 	std::string native_trace;              // write the hybrid's interrupt points, I/O reads, pokes and per-frame hashes here (native verification, NATIVE_PLAN.md N4)
+	bool native_trace_sound = false;       // ... and add a fifth hash to each frame line: every 68000 write to the YM2612 and the PSG so far (Sonic 1's sound driver is game code)
 	std::string profile;                   // profile mode: write per-function statistics (reference) here              // debugging aid: report every event from this frame on             // debugging aid: strict events but natural interrupts             // print every rendezvous to the console
 	std::vector<range> extra_ignore;
 	// VRAM ranges (plane name tables) where two words that both name tile 0 and differ only in the

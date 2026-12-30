@@ -167,6 +167,7 @@ private:
 	// ENTRY/EXIT events the hybrid has produced
 	FILE *m_ntrace = nullptr;
 	u64 m_ntrace_ev = 0;
+	u64 m_ntrace_sound = 0xcbf29ce484222325ULL;    // FNV-1a over the hybrid's 68000 writes to the YM2612 and PSG (native_trace_sound)
 	void ntrace_frame(sysctx &c);
 	void ntrace_poke(sysctx &c, u32 addr, int size, u32 value);
 	int m_hint_func = -1;
@@ -742,6 +743,29 @@ void s2verify_state::install_taps(sysctx &c)
 		};
 		c.taps.push_back(space.install_read_tap(0xa00000, 0xa1ffff, "s2v_ntrace_io", io));
 		c.taps.push_back(space.install_read_tap(0xc00000, 0xc0001f, "s2v_ntrace_vdp", io));
+		if (m_cfg.native_trace_sound)
+		{
+			// The sound chips as the game's code drives them (config native_trace_sound): each byte the
+			// 68000 writes to the YM2612's four ports ($A04000-3) and to the PSG ($C00011 and mirrors),
+			// as (low address byte, data) into a running hash.  The native build hashes its own writes
+			// the same way (sonic1c runtime/native/platform.c).  The Z80's writes are not included.
+			auto mix = [this] (u8 a, u8 v) {
+				m_ntrace_sound = (m_ntrace_sound ^ a) * 0x100000001b3ULL;
+				m_ntrace_sound = (m_ntrace_sound ^ v) * 0x100000001b3ULL;
+			};
+			c.taps.push_back(space.install_write_tap(0xa04000, 0xa04003, "s2v_ntrace_ym",
+					[mix] (offs_t offset, u16 &data, u16 mem_mask) {
+						if (ACCESSING_BITS_8_15)
+							mix(u8(offset & 0xfe), u8(data >> 8));
+						if (ACCESSING_BITS_0_7)
+							mix(u8((offset & 0xfe) | 1), u8(data));
+					}));
+			c.taps.push_back(space.install_write_tap(0xc00010, 0xc00017, "s2v_ntrace_psg",
+					[mix] (offs_t, u16 &data, u16 mem_mask) {
+						if (ACCESSING_BITS_0_7)
+							mix(0x11, u8(data));
+					}));
+		}
 	}
 	c.taps.push_back(space.install_read_tap(0xc00004, 0xc00007, "s2v_vdp_status",
 			[&c] (offs_t, u16 &data, u16) { c.last_vdp_status = data; }));
@@ -1636,8 +1660,11 @@ void s2verify_state::ntrace_frame(sysctx &c)
 	for (u32 i = 0; i < v.vram_words; i++) hv = ntrace_fnv(ntrace_fnv(hv, v.vram[i] >> 8), v.vram[i] & 0xff);
 	for (u32 i = 0; i < v.cram_words; i++) hc = ntrace_fnv(ntrace_fnv(hc, v.cram[i] >> 8), v.cram[i] & 0xff);
 	for (u32 i = 0; i < v.vsram_words; i++) hs = ntrace_fnv(ntrace_fnv(hs, v.vsram[i] >> 8), v.vsram[i] & 0xff);
-	fprintf(m_ntrace, "F %u %llu %016llx %016llx %016llx %016llx\n", m_frame, (unsigned long long)m_ntrace_ev,
+	fprintf(m_ntrace, "F %u %llu %016llx %016llx %016llx %016llx", m_frame, (unsigned long long)m_ntrace_ev,
 			(unsigned long long)hr, (unsigned long long)hv, (unsigned long long)hc, (unsigned long long)hs);
+	if (m_cfg.native_trace_sound)
+		fprintf(m_ntrace, " %016llx", (unsigned long long)m_ntrace_sound);     // (a fifth hash: the sound writes)
+	fputc('\n', m_ntrace);
 	fflush(m_ntrace);   // (a pipe read live by the native verifier: sonic2c tools/s2v_live.py)
 }
 
